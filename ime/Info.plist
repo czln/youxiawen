@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Youxiawen</string>
+<key>CFBundleIdentifier</key><string>local.inputmethod.BlueRows</string>
+<key>CFBundleName</key><string>有下文</string>
+<key>CFBundleDisplayName</key><string>有下文</string>
+<key>CFBundleIconFile</key><string>Youxiawen.icns</string>
+<key>CFBundleVersion</key><string>9</string>
+<key>CFBundleShortVersionString</key><string>0.9</string>
+<key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSUIElement</key><true/>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>InputMethodConnectionName</key><string>local.inputmethod.BlueRows_Connection</string>
+<key>InputMethodServerControllerClass</key><string>Youxiawen.SquirrelInputController</string>
+<key>InputMethodServerDelegateClass</key><string>Youxiawen.SquirrelInputController</string>
+<key>TISInputSourceID</key><string>local.inputmethod.BlueRows</string>
+<key>TISIntendedLanguage</key><string>zh-Hans</string>
+<key>ComponentInputModeDict</key><dict>
+  <key>tsInputModeListKey</key><dict>
+    <key>local.inputmethod.BlueRows.Hans</key><dict>
+      <key>TISInputSourceID</key><string>local.inputmethod.BlueRows.Hans</string>
+      <key>TISIntendedLanguage</key><string>zh-Hans</string>
+      <key>tsInputModeCharacterRepertoireKey</key><array><string>Hans</string><string>Hant</string></array>
+      <key>tsInputModeMenuIconFileKey</key><string>YouxiawenMenu.pdf</string>
+      <key>tsInputModePaletteIconFileKey</key><string>YouxiawenMenu.pdf</string>
+      <key>tsInputModeDefaultStateKey</key><true/>
+      <key>tsInputModeIsVisibleKey</key><true/>
+      <key>tsInputModePrimaryInScriptKey</key><true/>
+      <key>tsInputModeScriptKey</key><string>smUnicodeScript</string>
+    </dict>
+  </dict>
+  <key>tsVisibleInputModeOrderedArrayKey</key><array><string>local.inputmethod.BlueRows.Hans</string></array>
+</dict>
+<key>tsInputMethodCharacterRepertoireKey</key><array><string>Hans</string><string>Hant</string></array>
+<key>tsInputMethodIconFileKey</key><string>YouxiawenMenu.pdf</string>
+<key>TICapsLockLanguageSwitchCapable</key><true/>
+<key>NSAppTransportSecurity</key><dict>
+  <key>NSAllowsLocalNetworking</key><true/>
+</dict>
+</dict></plist>

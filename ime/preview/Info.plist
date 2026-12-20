@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>YouxiawenTrial</string>
+<key>CFBundleIdentifier</key><string>local.bluerows.trialwindow</string>
+<key>CFBundleName</key><string>有下文试打</string>
+<key>CFBundleDisplayName</key><string>有下文试打</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleIconFile</key><string>Youxiawen.icns</string>
+<key>CFBundleVersion</key><string>9</string>
+</dict></plist>

@@ -1,0 +1,65 @@
+{
+  "models": [
+    {"name": "Qwen3-0.6B-Base",   "repo": "mradermacher/Qwen3-0.6B-Base-GGUF",   "file": "Qwen3-0.6B-Base.Q4_K_M.gguf",   "quant": "Q4_K_M", "sha256": "1c728e4fe4abb28cde33b59cd66396e62b2ef755f53db44cdb54e9655b863782"},
+    {"name": "Qwen3.5-0.8B-Base", "repo": "mradermacher/Qwen3.5-0.8B-Base-GGUF", "file": "Qwen3.5-0.8B-Base.Q4_K_M.gguf", "quant": "Q4_K_M", "sha256": "99fe51dc14029f8fb69c9c90a8c59ce733488df22a2de09f4e69203bf1e9fd93"},
+    {"name": "Qwen3-1.7B-Base",   "repo": "mradermacher/Qwen3-1.7B-Base-GGUF",   "file": "Qwen3-1.7B-Base.Q4_K_M.gguf",   "quant": "Q4_K_M", "sha256": "8b5d946a169e62dd49444be8858c8a7f06067573de990b2bc19380d3a260b5fa"},
+    {"name": "Qwen3.5-2B-Base",   "repo": "mradermacher/Qwen3.5-2B-Base-GGUF",   "file": "Qwen3.5-2B-Base.Q4_K_M.gguf",   "quant": "Q4_K_M", "sha256": "1c42c644e4018f02ddf736e08426aa4597ba76f9de2aa649ef4cd669231743d3"},
+    {"name": "Qwen3-4B-Base",     "repo": "mradermacher/Qwen3-4B-Base-GGUF",     "file": "Qwen3-4B-Base.Q4_K_M.gguf",     "quant": "Q4_K_M", "sha256": "a7eb1d92eaf34e116f8b522aeeaf4072e66d69b5b10676e0cb7cd9e11889bed6"}
+  ],
+  "server": {
+    "ctx_size": 4096,
+    "n_gpu_layers": 99,
+    "seed": 42,
+    "port": 18080
+  },
+  "decode": {
+    "n_predict": 16,
+    "latency_n_predict": 8,
+    "stop": ["\n"]
+  },
+  "cases": {
+    "seed": 20261216,
+    "prefix_lengths": [2, 3, 5],
+    "clause_prefix_length": 2,
+    "max_target_chars": 20,
+    "min_han_per_sentence": 4,
+    "in_msg_max_chars": 200,
+    "history_max_msgs": 3,
+    "history_max_chars": 300,
+    "test_fraction": 0.3
+  },
+  "threshold": {
+    "start": 0.0,
+    "stop": 0.9,
+    "step": 0.05,
+    "max_wrong_show_rate": 0.25
+  },
+  "latency": {
+    "sample_size": 200,
+    "warmup": 10
+  },
+  "v2": {
+    "primary_models": ["Qwen3-0.6B-Base", "Qwen3-1.7B-Base"],
+    "l1_top_k": 4,
+    "l1_max_chars": 320,
+    "l2_max_cands": 3,
+    "decoder": {
+      "heal_tokens": true,
+      "beam_width": 3,
+      "n_predict": 16,
+      "stop": ["\n"],
+      "early_exit_prob": 0.03,
+      "ext_bar": 0.25,
+      "ngram_weight": 0.25
+    },
+    "threshold": {
+      "start": 0.0,
+      "stop": 0.98,
+      "step": 0.02,
+      "max_wrong_show_rate": 0.25,
+      "usability_min_precision": 0.50,
+      "usability_min_show_rate": 0.15,
+      "fallback_min_show_rate": 0.05
+    }
+  }
+}

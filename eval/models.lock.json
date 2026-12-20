@@ -1,0 +1,7 @@
+[
+  {"name": "Qwen3-0.6B-Base", "file": "Qwen3-0.6B-Base.Q4_K_M.gguf", "size": 396704960, "sha256": "1c728e4fe4abb28cde33b59cd66396e62b2ef755f53db44cdb54e9655b863782"},
+  {"name": "Qwen3.5-0.8B-Base", "file": "Qwen3.5-0.8B-Base.Q4_K_M.gguf", "size": 529297536, "sha256": "99fe51dc14029f8fb69c9c90a8c59ce733488df22a2de09f4e69203bf1e9fd93"},
+  {"name": "Qwen3-1.7B-Base", "file": "Qwen3-1.7B-Base.Q4_K_M.gguf", "size": 1107409024, "sha256": "8b5d946a169e62dd49444be8858c8a7f06067573de990b2bc19380d3a260b5fa"},
+  {"name": "Qwen3.5-2B-Base", "file": "Qwen3.5-2B-Base.Q4_K_M.gguf", "size": 1274396800, "sha256": "1c42c644e4018f02ddf736e08426aa4597ba76f9de2aa649ef4cd669231743d3"},
+  {"name": "Qwen3-4B-Base", "file": "Qwen3-4B-Base.Q4_K_M.gguf", "size": 2497280736, "sha256": "a7eb1d92eaf34e116f8b522aeeaf4072e66d69b5b10676e0cb7cd9e11889bed6"}
+]

@@ -1,0 +1,53 @@
+# macOS
+.DS_Store
+
+# Build outputs
+build/
+DerivedData/
+*.app/
+.swiftpm/
+.build/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Models & training artifacts (never commit)
+models/
+*.gguf
+*.safetensors
+*.bin
+adapters/
+checkpoints/
+
+# Personal corpus & local databases (privacy: never commit)
+data/
+corpus/
+*.sqlite
+*.db
+*.jsonl
+
+# Secrets
+.env*
+results/
+
+# Local review notes, evaluation output, user profiles and distribution files
+.reviews/
+docs/eval/
+*.log
+*.userdb/
+*.sqlite3
+*.sqlite-*
+*.db-*
+user.yaml
+installation.yaml
+custom_phrase.txt
+*.rime/
+*.zip
+*.pkg
+*.dmg
+*.p12
+*.pem
+*.key
+*.mobileprovision
