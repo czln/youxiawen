@@ -8,7 +8,7 @@
 
 | 平台 | 进度 |
 | --- | --- |
-| macOS | 支持 Apple Silicon，构建目标为 macOS 14 及以上。源码标签为 `macos-v0.9` |
+| macOS | 支持 Apple Silicon，构建目标为 macOS 14 及以上。源码标签为 `macos-v0.9.1` |
 | Windows | 在 `feature/windows` 分支开发，尚无可安装版本 |
 
 ## 从源码构建
