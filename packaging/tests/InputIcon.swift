@@ -1,33 +1,66 @@
 import CoreGraphics
 import Foundation
 
-// The input menu and the caret switcher can draw the same 16 pt template.
-// Measure its visible strokes, including on Retina screens, not just the page.
-let file = URL(fileURLWithPath: CommandLine.arguments[1])
-guard let document = CGPDFDocument(file as CFURL), document.numberOfPages == 1,
-      let page = document.page(at: 1),
-      page.getBoxRect(.mediaBox) == CGRect(x: 0, y: 0, width: 16, height: 16) else {
-  fatalError("Expected one 16 pt input source template")
-}
-for scale in [1, 2] {
-  let side = 16 * scale
-  guard let context = CGContext(data: nil, width: side, height: side,
-          bitsPerComponent: 8, bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
+// On the 2x Mac the caret draws a 20 pt wide image inside a 23 pt high
+// selection. An odd page height avoids rounding the keycap down by one
+// physical pixel. Keep half a point clear on both sides of the 16 pt keycap.
+let canvas = CGRect(x: 0, y: 0, width: 22, height: 17)
+let plate = canvas.insetBy(dx: 0, dy: 0.5)
+let palette = CGRect(x: 0, y: 0, width: 16, height: 16)
+
+func render(_ scale: Int, draw: (CGContext) -> Void) -> [Int] {
+  let w = Int(canvas.width) * scale, h = Int(canvas.height) * scale
+  guard let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+          bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
           bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
         let bytes = context.data?.assumingMemoryBound(to: UInt8.self) else {
     fatalError("Could not render the input source template")
   }
   context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
-  context.drawPDFPage(page)
+  draw(context)
+  return (0..<(w * h)).map { Int(bytes[$0 * 4 + 3]) }
+}
+
+func template(_ path: String, pageSize: CGRect, scale: Int) -> [Int] {
+  let file = URL(fileURLWithPath: path)
+  guard let document = CGPDFDocument(file as CFURL), document.numberOfPages == 1,
+        let page = document.page(at: 1), page.getBoxRect(.mediaBox) == pageSize else {
+    fatalError("Unexpected page size or count in \(file.lastPathComponent)")
+  }
+  return render(scale) { context in
+    context.translateBy(x: canvas.midX - pageSize.midX, y: canvas.midY - pageSize.midY)
+    context.drawPDFPage(page)
+  }
+}
+
+func bounds(_ pixels: [Int], width: Int) -> CGRect {
   var ink = CGRect.null
-  for pixel in 0..<(side * side) where bytes[pixel * 4 + 3] >= 128 {
-    ink = ink.union(CGRect(x: pixel % side, y: pixel / side, width: 1, height: 1))
+  for i in pixels.indices where pixels[i] >= 128 {
+    ink = ink.union(CGRect(x: i % width, y: i / width, width: 1, height: 1))
   }
-  print("Input source icon \(scale)x: \(Int(ink.width)) × \(Int(ink.height)) px")
+  return ink
+}
+
+precondition(CommandLine.arguments.count == 3, "Expected menu and palette PDFs")
+for scale in [1, 2] {
+  let w = Int(canvas.width) * scale
+  let menu = template(CommandLine.arguments[1], pageSize: canvas, scale: scale)
+  let glyph = template(CommandLine.arguments[2], pageSize: palette, scale: scale)
+  let keycap = render(scale) { context in
+    context.addPath(CGPath(roundedRect: plate, cornerWidth: 5, cornerHeight: 5, transform: nil))
+    context.fillPath()
+  }
+  // The glyph must be a transparent cutout. White ink would disappear when tinted.
+  let error = menu.indices.reduce(0) { $0 + abs(menu[$1] + glyph[$1] - keycap[$1]) }
+  precondition(error < menu.count * 3, "Keycap outline or transparent cutout has changed")
+  let mark = bounds(glyph, width: w)
   let factor = CGFloat(scale)
-  guard (10...12).contains(ink.width / factor), (9...11).contains(ink.height / factor),
-        abs(ink.midX - CGFloat(side) / 2) <= 0.5, abs(ink.midY - CGFloat(side) / 2) <= 0.5 else {
-    fputs("Input source icon is oversized, too small or off center\n", stderr)
-    exit(1)
+  precondition((10...12).contains(mark.width / factor) && (9...11).contains(mark.height / factor)
+    && abs(mark.midX / factor - canvas.midX) <= 0.5
+    && abs(mark.midY / factor - canvas.midY) <= 0.75, "Unexpected glyph size or position")
+  if scale == 2 {
+    precondition(bounds(menu, width: w) == CGRect(x: 0, y: 1, width: 44, height: 32),
+                 "Expected a centered Retina keycap with one clear row on each side")
   }
+  print("Input source \(scale)x: keycap \(22 * scale) × \(16 * scale), glyph \(Int(mark.width)) × \(Int(mark.height)) px")
 }
