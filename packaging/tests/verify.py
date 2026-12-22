@@ -84,7 +84,7 @@ def verify_brand(app, name, executable, suffix=""):
         assert (res / icon).read_bytes() == (ROOT / "ime/Brand" / icon).read_bytes()
 
 
-def exercise(work, inference, offline, launchd=False):
+def exercise(work, inference, offline, launchd=False, backend_smoke=None):
     hashes = {name: sha for sha, name in (line.split() for line in (PACKAGES / "SHA256SUMS").read_text().splitlines())}
     setup = unpack(work, "有下文-安装器.zip", hashes)
     full = unpack(work, "有下文-离线版.zip", hashes) if offline else None
@@ -148,6 +148,24 @@ def exercise(work, inference, offline, launchd=False):
     # An unavailable model on an existing install cannot change the current mode.
     action(helper, "light", expected=1)
     assert not plist.exists()
+    if backend_smoke:
+        # Real locked model is loaded only in the isolated account. Backend
+        # selection is exercised through the installer and installed settings.
+        action(helper, "light", "--model-file", backend_smoke, "--cpu")
+        cfg = plistlib.loads(plist.read_bytes())
+        args = cfg["ProgramArguments"]
+        assert args[args.index("--n-gpu-layers") + 1] == "0"
+        assert args[args.index("--llama-port") + 1] == "0"
+        probe(cfg)
+        action(helper, "light")
+        cfg = plistlib.loads(plist.read_bytes())
+        args = cfg["ProgramArguments"]
+        assert args[args.index("--n-gpu-layers") + 1] == "99"
+        assert args[args.index("--llama-port") + 1] == "0"
+        assert len(list(models.glob("*.gguf"))) == 1
+        print("CPU inference, GPU selection and model reuse passed; physical Metal acceleration not asserted", flush=True)
+        action(helper, "basic")
+        assert not plist.exists() and list(models.glob("*.gguf"))
     if full:
         for selection, expected in [("light", "0.6B"), ("standard", "1.7B")]:
             action(full, selection)
@@ -210,6 +228,7 @@ if __name__ == "__main__":
     parser.add_argument("--offline", action="store_true", help="also verify the offline ZIP and both model installs")
     parser.add_argument("--inference", action="store_true", help="run both model servers on temporary loopback ports")
     parser.add_argument("--launchd", action="store_true", help="test inference using a unique temporary launchd job")
+    parser.add_argument("--backend-smoke", type=Path, help="validate CPU inference using locked light GGUF; switch to GPU configuration")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="bluerows-check-") as folder:
-        exercise(Path(folder).resolve(), args.inference or args.launchd, args.offline or args.inference or args.launchd, args.launchd)
+        exercise(Path(folder).resolve(), args.inference or args.launchd, args.offline or args.inference or args.launchd, args.launchd, args.backend_smoke)

@@ -7,6 +7,7 @@ final class InstallerState: ObservableObject {
   let settingsOnly: Bool
   let models: [LocalModel]
   @Published var selected: LocalModel?
+  @Published var useGPU: Bool
   @Published var localFile: URL?
   @Published var installed: Bool
   @Published var busy = false
@@ -28,6 +29,7 @@ final class InstallerState: ObservableObject {
     models = try LocalModel.load(from: resources.appendingPathComponent("models.json"))
     installed = location.installedApp != nil
     selected = location.setupSelection(in: models)
+    useGPU = location.usesGPU
   }
 
   var offline: Bool { FileManager.default.fileExists(atPath: resources.appendingPathComponent("Models").path) }
@@ -72,6 +74,7 @@ final class InstallerState: ObservableObject {
     let selection = selected
     let source = localFile
     let remove = deleteModels
+    let gpu = useGPU
     Task {
       defer {
         busy = false
@@ -82,7 +85,7 @@ final class InstallerState: ObservableObject {
       do {
         let outcome = try await Task.detached(priority: .userInitiated) {
           if removing { return try installer.uninstall(deleteModels: remove) }
-          return try installer.install(model: selection, localFile: source, deleteModels: remove)
+          return try installer.install(model: selection, localFile: source, deleteModels: remove, useGPU: gpu)
         }.value
         result = outcome
         selected = outcome.model
@@ -182,7 +185,7 @@ struct InstallerView: View {
         }
       }
     }
-    .padding(30).frame(width: 550, height: 540)
+    .padding(30).frame(width: 550, height: 600)
     .background(Color(nsColor: .windowBackgroundColor))
     .alert("未能完成操作", isPresented: Binding(get: { state.failure != nil },
                                       set: { if !$0 { state.failure = nil } })) {
@@ -219,6 +222,10 @@ struct InstallerView: View {
       option(nil, "纯拼音", "九选、翻页和个人词库", "无需下载")
       option(state.models[0], "轻量 AI", "0.6B · 占用更少内存", state.modelDetail(state.models[0]))
       option(state.models[1], "标准 AI", "1.7B · 更大的本地模型", state.modelDetail(state.models[1]))
+      Picker("本地 AI 推理设备", selection: $state.useGPU) {
+        Text("GPU（Apple Metal，推荐）").tag(true)
+        Text("CPU").tag(false)
+      }.pickerStyle(.segmented).disabled(state.selected == nil)
       if state.selected == nil {
         Text("纯拼音不启动 AI 后台。词库随程序提供，可在输入法菜单检查更新。")
           .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.top, 6)

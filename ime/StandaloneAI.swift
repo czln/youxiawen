@@ -130,12 +130,27 @@ struct StandaloneAI {
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
   }
 
-  func agentData(for model: LocalModel) throws -> Data {
+  /// Legacy installations default to Metal. The managed launch agent keeps
+  /// the chosen execution mode even after a daemon or machine restart.
+  var usesGPU: Bool {
+    guard let attrs = try? fm.attributesOfItem(atPath: plist.path),
+          attrs[.type] as? FileAttributeType == .typeRegular,
+          (attrs[.size] as? NSNumber)?.intValue ?? Int.max < 1_048_576,
+          let bytes = try? Data(contentsOf: plist),
+          let job = try? PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any],
+          job["Label"] as? String == Self.label,
+          let args = job["ProgramArguments"] as? [String],
+          let index = args.firstIndex(of: "--n-gpu-layers"), index + 1 < args.count else { return true }
+    return args[index + 1] != "0"
+  }
+
+  func agentData(for model: LocalModel, useGPU: Bool? = nil) throws -> Data {
     let log = support.appendingPathComponent("ai_daemon.log").path
     let args = [
       runtime.appendingPathComponent("bin/python3.12").path, "-I", "-S", "-B",
       runtime.appendingPathComponent("tools/ai_daemon.py").path,
-      "--host", "127.0.0.1", "--port", "18181", "--llama-port", "18180",
+      "--host", "127.0.0.1", "--port", "18181", "--llama-port", "0",
+      "--n-gpu-layers", (useGPU ?? usesGPU) ? "99" : "0",
       "--model", models.appendingPathComponent(model.file).path,
       "--history", support.appendingPathComponent("ai_history.jsonl").path,
       "--llama-log", support.appendingPathComponent("llama_server.log").path
@@ -169,13 +184,13 @@ struct StandaloneAI {
   }
 
   /// Caller holds the installation lock while switching models.
-  func configure(_ model: LocalModel?) throws {
+  func configure(_ model: LocalModel?, useGPU: Bool = true) throws {
     if let model {
       try Self.ensureDirectory(models)
       try Self.ensureDirectory(plist.deletingLastPathComponent())
       try Self.write(Data(model.file.utf8), to: selection)
       guard available else { throw SetupError("本地模型或推理程序不完整。") }
-      try Self.write(try agentData(for: model), to: plist)
+      try Self.write(try agentData(for: model, useGPU: useGPU), to: plist)
       try bootstrap()
     } else {
       for path in [selection, plist] where fm.fileExists(atPath: path.path) {

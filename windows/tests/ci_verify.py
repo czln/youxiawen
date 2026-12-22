@@ -22,6 +22,14 @@ class StartupInfo(c.Structure):
                 ("wShowWindow", w.WORD), ("cbReserved2", w.WORD), ("lpReserved2", P(w.BYTE)),
                 ("hStdInput", w.HANDLE), ("hStdOutput", w.HANDLE), ("hStdError", w.HANDLE)]
 
+class TokenUser(c.Structure):
+    _fields_ = [("Sid", w.LPVOID), ("Attributes", w.DWORD)]
+
+
+class TokenDefaultDacl(c.Structure):
+    _fields_ = [("DefaultDacl", w.LPVOID)]
+
+
 class ProcessInfo(c.Structure):
     _fields_ = [("hProcess", w.HANDLE), ("hThread", w.HANDLE),
                 ("dwProcessId", w.DWORD), ("dwThreadId", w.DWORD)]
@@ -33,6 +41,10 @@ def api(dll, name, result, *args):
 
 open_token = api(adv, "OpenProcessToken", w.BOOL, w.HANDLE, w.DWORD, P(w.HANDLE))
 get_token = api(adv, "GetTokenInformation", w.BOOL, w.HANDLE, w.DWORD, w.LPVOID, w.DWORD, P(w.DWORD))
+set_token = api(adv, "SetTokenInformation", w.BOOL, w.HANDLE, w.DWORD, w.LPVOID, w.DWORD)
+sid_len = api(adv, "GetLengthSid", w.DWORD, w.LPVOID)
+init_acl = api(adv, "InitializeAcl", w.BOOL, w.LPVOID, w.DWORD, w.DWORD)
+allow_ace = api(adv, "AddAccessAllowedAce", w.BOOL, w.LPVOID, w.DWORD, w.DWORD, w.LPVOID)
 restrict = api(adv, "CreateRestrictedToken", w.BOOL, w.HANDLE, w.DWORD, w.DWORD, w.LPVOID,
                w.DWORD, w.LPVOID, w.DWORD, w.LPVOID, P(w.HANDLE))
 launch = api(adv, "CreateProcessAsUserW", w.BOOL, w.HANDLE, w.LPCWSTR, w.LPWSTR,
@@ -55,7 +67,32 @@ def elevated(token):
     return bool(state.value)
 
 
+def set_private_default_dacl(token):
+    # A LUA token can inherit a runner's administrator-only default DACL.
+    # Give only the same token user access to newly created test objects
+    # (e.g. anonymous subprocess pipes); no existing ACL, account, privilege,
+    # security policy, or system object is modified.
+    length = w.DWORD()
+    if get_token(token, 1, None, 0, c.byref(length)) or c.get_last_error() != 122:
+        raise RuntimeError("Unexpected TokenUser query result")
+    data = c.create_string_buffer(length.value)
+    check(get_token(token, 1, data, length, c.byref(length)))
+    user = c.cast(data, P(TokenUser)).contents
+    # sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) + SID length.
+    acl = c.create_string_buffer(8 + 8 + sid_len(user.Sid))
+    check(init_acl(acl, len(acl), 2))  # ACL_REVISION
+    check(allow_ace(acl, 2, 0x10000000, user.Sid))  # GENERIC_ALL, current user only
+    default = TokenDefaultDacl(c.cast(acl, w.LPVOID))
+    check(set_token(token, 6, c.byref(default), c.sizeof(default)))  # TokenDefaultDacl
+
+
 def verify(args):
+    result = subprocess.run(
+        [sys.executable, "-c", "import sys;sys.stdout.buffer.write(sys.stdin.buffer.read())"],
+        input=b"ci-pipe-check", capture_output=True, timeout=10, check=True)
+    if result.stdout != b"ci-pipe-check":
+        raise RuntimeError("Standard-token subprocess pipe round-trip failed")
+    print("Standard-token subprocess pipe round-trip passed", flush=True)
     # All writable fixtures are created by the standard-token process in its
     # own user Temp directory; the built packages are read-only test inputs.
     scratch = Path(os.environ["LOCALAPPDATA"]) / "Temp"
@@ -68,7 +105,7 @@ def main():
         raise RuntimeError("CI-only verifier; use verify.py directly on a standard desktop account")
     args = sys.argv[1:]
     token = w.HANDLE()
-    check(open_token(current(), 0x000B, c.byref(token)))  # query, duplicate, assign-primary
+    check(open_token(current(), 0x008B, c.byref(token)))  # query, duplicate, assign-primary, adjust-default
     try:
         is_elevated = elevated(token)
         if args and args[0] == "--child":
@@ -85,6 +122,7 @@ def main():
         try:
             if elevated(restricted):
                 raise RuntimeError("Restricted token is still elevated; refusing to test")
+            set_private_default_dacl(restricted)
             command = c.create_unicode_buffer(subprocess.list2cmdline([sys.executable, "-X", "utf8", "-B", str(Path(__file__).resolve()), "--child", *args]))
             startup = StartupInfo()
             startup.cb = c.sizeof(startup)

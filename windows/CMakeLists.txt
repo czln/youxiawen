@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Youxiawen VERSION 0.10.0 LANGUAGES CXX RC)
+project(Youxiawen VERSION 0.10.1 LANGUAGES CXX RC)
 if(NOT WIN32)
     message(FATAL_ERROR "Windows SDK or MinGW-w64 is required")
 endif()

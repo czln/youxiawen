@@ -30,10 +30,15 @@ final class InstallerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
           let installer = Installation(location: location, resources: resources, settingsOnly: settings, progress: progress)
           let models = try LocalModel.load(from: installer.catalog)
           let result: InstallResult
+          let gpu = !args.contains("--cpu")
+          let localFile: URL?
+          if let index = args.firstIndex(of: "--model-file"), index + 1 < args.count {
+            localFile = URL(fileURLWithPath: args[index + 1])
+          } else { localFile = nil }
           switch args[2] {
           case "basic": result = try installer.install(model: nil, deleteModels: args.last == "--delete-models")
-          case "light": result = try installer.install(model: models[0])
-          case "standard": result = try installer.install(model: models[1])
+          case "light": result = try installer.install(model: models[0], localFile: localFile, useGPU: gpu)
+          case "standard": result = try installer.install(model: models[1], localFile: localFile, useGPU: gpu)
           case "uninstall": result = try installer.uninstall(deleteModels: args.last == "--delete-models")
           default: throw SetupError("Unknown staging action")
           }
@@ -57,7 +62,7 @@ final class InstallerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     let host = NSHostingView(rootView: InstallerView(state: state))
-    window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 550, height: 540),
+    window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 550, height: 600),
                       styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
     window.delegate = self
     window.title = state.title

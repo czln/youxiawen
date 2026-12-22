@@ -103,7 +103,17 @@ struct ModelTests {
       try Data("old".utf8).write(to: oldFile)
       try StandaloneAI.ensureDirectory(location.models)
       try StandaloneAI.ensureDirectory(location.plist.deletingLastPathComponent())
-      let originalPlist = try location.agentData(for: item)
+      let cpuPlist = try location.agentData(for: item, useGPU: false)
+      let cpuConfig = try PropertyListSerialization.propertyList(from: cpuPlist, format: nil) as! [String: Any]
+      let cpuArgs = cpuConfig["ProgramArguments"] as! [String]
+      try expect(cpuArgs[cpuArgs.firstIndex(of: "--n-gpu-layers")! + 1] == "0", "CPU no offload")
+      try expect(cpuArgs[cpuArgs.firstIndex(of: "--llama-port")! + 1] == "0", "private server port")
+      try StandaloneAI.write(cpuPlist, to: location.plist)
+      try expect(!location.usesGPU, "CPU choice persisted")
+      let priorCPU = try location.agentData(for: item)
+      let priorArgs = (try PropertyListSerialization.propertyList(from: priorCPU, format: nil) as! [String: Any])["ProgramArguments"] as! [String]
+      try expect(priorArgs[priorArgs.firstIndex(of: "--n-gpu-layers")! + 1] == "0", "restart preserves CPU selection")
+      let originalPlist = try location.agentData(for: item, useGPU: true)
       try StandaloneAI.write(originalPlist, to: location.plist)
       try StandaloneAI.write(Data("prior".utf8), to: location.selection)
       do {

@@ -1,0 +1,137 @@
+name: Package and publish v0.10.1 preview
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-v0.10.1.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: youxiawen-release-v0.10.1
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Pin and check the exact previously tested Windows source
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e .github/v0.10.1-source.patch
+          # One-time preview: the owner requested skipping the Mac functional
+          # suite. Reuse the verified Windows artifact only if product files
+          # are byte-for-byte unchanged from its tested revision.
+          git diff --exit-code d91489f8f8f7c631723256908ee6214b5566a4aa HEAD -- . ':(exclude).github/workflows/release-v0.10.1.yml'
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+  macos:
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - name: Build macOS preview installer and check package version
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          python3 -B packaging/build.py
+          # Full functional suite intentionally skipped for this preview.
+          python3 -B - <<'PYMAC'
+          import io, plistlib, zipfile
+          def check(z, name):
+              info = plistlib.loads(z.read(name))
+              assert info["CFBundleShortVersionString"] == "0.10.1", (name, info["CFBundleShortVersionString"])
+              assert info["CFBundleVersion"] == "13", (name, info["CFBundleVersion"])
+              print(name, info["CFBundleShortVersionString"], info["CFBundleVersion"])
+          with zipfile.ZipFile("build/standalone/有下文-安装器.zip") as outer:
+              info, = [n for n in outer.namelist() if n.endswith(".app/Contents/Info.plist")]
+              check(outer, info)
+              with zipfile.ZipFile(io.BytesIO(outer.read(info.replace("Info.plist", "Resources/Youxiawen.zip")))) as inner:
+                  infos = [n for n in inner.namelist() if n.endswith(".app/Contents/Info.plist")]
+                  assert len(infos) == 2, infos
+                  for name in infos:
+                      check(inner, name)
+          PYMAC
+          mkdir release-assets
+          cp "build/standalone/有下文-安装器.zip" release-assets/Youxiawen-macOS-0.10.1-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: release-assets/*.zip
+          if-no-files-found: error
+          compression-level: 0
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: [prepare, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: v0.10.1
+      RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-release
+          path: release-assets
+      - name: Download and verify the previously validated Windows artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/artifacts/17562109569/zip" > windows-artifact.zip
+          echo "d1985475c3030cdc771d3219a068f1e6120643e25d58d43df83f1f521a9de411  windows-artifact.zip" | sha256sum -c -
+          python3 -B - <<'PYWIN'
+          import pathlib, zipfile
+          name = "Youxiawen-Windows-0.10.1-x64.zip"
+          with zipfile.ZipFile("windows-artifact.zip") as z:
+              assert z.namelist() == [name], z.namelist()
+              with z.open(name) as src, pathlib.Path("release-assets", name).open("wb") as dst:
+                  import shutil
+                  shutil.copyfileobj(src, dst)
+          PYWIN
+      - name: Publish only after both platform installers exist
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          test -s Youxiawen-Windows-0.10.1-x64.zip
+          test -s Youxiawen-macOS-0.10.1-arm64.zip
+          sha256sum *.zip > SHA256SUMS
+          cat > ../release-notes.md <<'EOF'
+          ## 有下文 · 双平台开发预览
+          Windows 0.10.1（x64，包含 32/64 位 TSF 客户端）与 macOS 0.10.1（Apple Silicon，macOS 14+）。
+
+          ### 下载与安装
+          - Windows：Youxiawen-Windows-0.10.1-x64.zip。完整解压，双击 Setup.cmd，在同一安装器内选择 CPU 或 NVIDIA CUDA（不可用时回退 CPU），可免注册试打或安装系统输入法。未签名，请勿降低系统安全策略。详见 [Windows 指南](https://github.com/czln/youxiawen/blob/main/docs/windows.md)。
+          - macOS：Youxiawen-macOS-0.10.1-arm64.zip。解压后打开有下文安装器，选择纯拼音、轻量或标准模型，以及 CPU 或 Apple Metal GPU。当前为 ad-hoc 签名，未进行 Apple 公证；详见 [安装指南](https://github.com/czln/youxiawen/blob/main/docs/standalone.md)。
+          - 各平台模型按需下载并复用，自带锁定版本 llama-server，不改动系统现有推理程序。SHA256SUMS 用于校验下载完整性。
+
+          ### 验证范围
+          Windows：此前相同源码的成品已通过真实轻量模型 CPU 推理、CUDA 不可用时回退、CPU/GPU 安装选择器、基础拼音、版本和校验值测试。
+          macOS：本次为构建预览，按授权跳过完整功能验收；保留构建、归档、签名和程序版本基本检查。CPU/GPU 选择及独立 llama-server 的真实 Mac 推理、完整安装和生命周期尚未验证。两端真实桌面安装注册和物理 NVIDIA/Metal GPU 加速均未覆盖。
+          EOF
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to replace published assets."
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" --target "$RELEASE_SHA" --title "有下文 0.10.1 · Windows / macOS" --draft --prerelease --notes-file ../release-notes.md
+          gh release upload "$RELEASE_TAG" *.zip SHA256SUMS
+          test "$(gh release view "$RELEASE_TAG" --json assets --jq '.assets | length')" = 3
+          gh release edit "$RELEASE_TAG" --draft=false
+          gh release view "$RELEASE_TAG" --json url,tagName,isDraft,isPrerelease,assets

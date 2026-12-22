@@ -1,10 +1,10 @@
 # 有下文 AI 输入法 · Windows 开发预览
 
-0.10.0 面向 Windows 10/11 x64 桌面应用，包含 64 位输入引擎以及 64 位和 32 位两种 TSF 客户端。提供 CPU 和 NVIDIA CUDA 两种开发包，均尚未签名。可以先在试打窗口体验，再决定是否安装为系统输入法。
+0.10.1 面向 Windows 10/11 x64 桌面应用，包含 64 位输入引擎以及 64 位和 32 位两种 TSF 客户端。Release 仅提供一个 Windows 安装包，安装器内选择 CPU 或 NVIDIA CUDA；组件尚未签名。可以先在试打窗口体验，再决定是否安装为系统输入法。
 
 ## 免注册试打
 
-完整解压 `Youxiawen-Windows-x64.zip`，打开 `Youxiawen\Youxiawen.exe`。窗口内的输入框独立使用有下文，关闭窗口即可结束试打。无需安装 Rime、Python 或模型。默认离线使用雾凇拼音。
+完整解压 Release 中 Windows ZIP，双击 `Setup.cmd`，选择 CPU 或 GPU 后点击「免安装试打」。源码构建的单后端 ZIP 可直接打开 `Youxiawen\Youxiawen.exe`。窗口内的输入框独立使用有下文，关闭窗口即可结束试打。无需安装 Rime、Python 或模型。默认离线使用雾凇拼音。
 
 1. 输入 `nihao`，输入框里应显示分好音节的拼音。按空格上屏「你好」。选中旧文字再打拼音，可以按 Esc 恢复原文及选区。
 2. 输入 `shi`，默认横排显示 9 个候选。按 `=` 翻页后显示三行，每行最多 9 个。蓝色底纹标出当前页，数字键只选这一行，鼠标能点击任一行。新一组拼音从一行开始。候选不足时按实际数量显示，屏幕上下空间不足时只显示当前行。
@@ -50,9 +50,9 @@ CUDA 版将普通续写、前文重排、句中重排的上下文分别保留。
 
 ## 系统输入法注册
 
-仅供开发机测试。Windows 对第三方输入法有[签名及兼容性要求](https://learn.microsoft.com/windows/apps/design/input/input-method-editors)，未签名组件可能被系统拒绝。请勿降低系统安全策略。建议使用隔离测试机，准备另一个可切换的输入源。普通试打无需执行以下命令。
+打开同一安装器，选择 CPU 或 GPU 后点击「安装或更新」；只注册选择的版本。卸载使用「卸载」。切换后端可重新运行同一安装器，模型和词库保持在同一目录。仅供开发机测试。Windows 对第三方输入法有[签名及兼容性要求](https://learn.microsoft.com/windows/apps/design/input/input-method-editors)，未签名组件可能被系统拒绝。请勿降低系统安全策略。建议使用隔离测试机，准备另一个可切换的输入源。普通试打无需执行以下命令。
 
-在已解压的 `Youxiawen` 目录中，用 64 位 PowerShell 执行只读校验。包内摘要用于发现损坏，无法证明发布者身份。
+如需手工验收，在安装包内 `variants/CPU/Youxiawen` 或 `variants/CUDA/Youxiawen`（单后端开发包为 `Youxiawen`）目录中，用 64 位 PowerShell 执行只读校验。包内摘要用于发现损坏，无法证明发布者身份。
 
 ```powershell
 .\Setup.ps1 -VerifyOnly
@@ -81,13 +81,15 @@ cd youxiawen
 python -X utf8 -B windows/build.py
 # 另行生成含 NVIDIA 加速和 CPU 回退的版本
 python -X utf8 -B windows/build.py --cuda
+# 组合单个 Windows 安装器
+python -X utf8 -B windows/package_installer.py
 # 下载缓存完整后可离线重建
 python -X utf8 -B windows/build.py --offline
 # 仅重新编译客户端、输入引擎和测试
 python -X utf8 -B windows/build.py --offline --native-only
 ```
 
-构建在临时目录部署公开词库，验证空白账户下的上屏、翻页和会话隔离，再打包明确列出的公共资源。CPU 包在 `build/windows/Youxiawen-Windows-x64.zip`，CUDA 包在 `build/windows/cuda/Youxiawen-Windows-x64.zip`。旁边有 `SHA256SUMS` 与可直接试打的 `Youxiawen` 目录。成品不含模型或开发者数据。两种构建均支持 `--offline`。
+构建在临时目录部署公开词库，验证空白账户下的上屏、翻页和会话隔离，再打包明确列出的公共资源。CPU 包在 `build/windows/Youxiawen-Windows-x64.zip`，CUDA 包在 `build/windows/cuda/Youxiawen-Windows-x64.zip`。旁边有 `SHA256SUMS` 与可直接试打的 `Youxiawen` 目录。成品不含模型或开发者数据。两种构建均支持 `--offline`。组合安装器为 `build/windows/Youxiawen-Windows-Installer-x64.zip`，两个后端在同一包内；只有选中的程序复制至 Program Files。
 
 ## 验证与已知边界
 
