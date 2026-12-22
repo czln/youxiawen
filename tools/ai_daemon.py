@@ -2,7 +2,7 @@
 """Persistent local AI continuation inference & L1/L2 personal memory daemon.
 
 Serves HTTP on 127.0.0.1:18181 for 有下文 AI 输入法 using pure Python stdlib.
-Supervises llama-server strictly on 127.0.0.1:18180 with serialized GPU access,
+Supervises its own loopback llama-server with serialized GPU access,
 latest-req_id stale-request skipping, 30s LRU caching, and zero-leak /record filtering.
 """
 from __future__ import annotations
@@ -18,6 +18,8 @@ import math
 import os
 import re
 import signal
+import socket
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -543,6 +545,9 @@ class LocalLlamaServer:
                 "--seed", str(self.cfg["seed"]),
                 "--no-webui",
             ]
+            if self.cfg["n_gpu_layers"] == 0 and sys.platform == "darwin":
+                # Explicit CPU mode must not submit any compute to Metal.
+                cmd.extend(["--device", "none"])
             options = {}
             if self.api_key:
                 # Keep the temporary key out of command lines and ignore ambient
@@ -564,10 +569,31 @@ class LocalLlamaServer:
                 rc = self.proc.returncode if self.proc else -1
                 raise LlamaStartupError(f"llama-server exited early (code {rc})")
             if self.is_healthy(0.15 if os.name == "nt" else 1.0):
-                return
+                # /health is unauthenticated in llama.cpp. Do not accept a
+                # foreign server on a colliding local port.
+                if self.api_key and not self._authenticated_peer():
+                    self.stop()
+                    raise LlamaStartupError("Unexpected llama-server on private loopback port")
+                if self.proc is not None and self.proc.poll() is None:
+                    return
             time.sleep(0.05 if os.name == "nt" else 0.25)
         self.stop()
         raise LlamaStartupError(f"llama-server did not become healthy in {wait_timeout}s")
+
+    def _authenticated_peer(self) -> bool:
+        try:
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)) as conn:
+                conn.request("GET", "/v1/models")
+                response = conn.getresponse()
+                response.read()
+                if response.status != 401:
+                    return False
+                conn.request("GET", "/v1/models", headers={"Authorization": f"Bearer {self.api_key}"})
+                response = conn.getresponse()
+                response.read()
+                return response.status == 200
+        except (OSError, http.client.HTTPException):
+            return False
 
     def _launch(self, cmd: list[str], out, **options) -> subprocess.Popen:
         return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **options)
@@ -2469,7 +2495,9 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--host", default=DEFAULT_BIND_HOST, help="Bind host (default 127.0.0.1)")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT, help="Daemon HTTP port (default 18181)")
-    ap.add_argument("--llama-port", type=int, default=DEFAULT_LLAMA_PORT, help="llama-server port (default 18180)")
+    ap.add_argument("--llama-port", type=int, default=DEFAULT_LLAMA_PORT, help="llama-server port; 0 selects a private loopback port")
+    ap.add_argument("--n-gpu-layers", type=int, default=99, choices=(0, 99),
+                    help="0 for CPU only, 99 for GPU offload")
     ap.add_argument("--model", default=str(DEFAULT_MODEL), help="Path to GGUF model, or 'auto'")
     ap.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS, help="Seed corpus JSONL path")
     ap.add_argument("--history", type=Path, default=DEFAULT_HISTORY, help="Live history JSONL path")
@@ -2508,13 +2536,22 @@ def main(argv: list[str] | None = None) -> int:
 
     model_path = select_auto_model_path() if str(args.model).strip().lower() == "auto" else Path(args.model)
     llama_log = args.llama_log or (args.history.parent / "llama_server.log" if args.history else None)
+    llama_port = args.llama_port
+    if llama_port == 0:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            llama_port = listener.getsockname()[1]
+    if not 0 < llama_port < 65536:
+        ap.error("Invalid llama-server port")
     llama = LocalLlamaServer(
         model_path=model_path,
-        port=args.llama_port,
+        port=llama_port,
+        n_gpu_layers=args.n_gpu_layers,
+        api_key=secrets.token_urlsafe(32) if ai_resources.BUNDLED or args.llama_port == 0 else None,
         ctx_size=args.ctx_size,
         n_parallel=args.n_parallel,
         n_threads=args.n_threads,
-        flash_attn=args.flash_attn,
+        flash_attn="auto" if args.n_gpu_layers == 0 else args.flash_attn,
         log_path=llama_log,
     )
     state = DaemonState(
@@ -2558,7 +2595,7 @@ def main(argv: list[str] | None = None) -> int:
             state.initialize(start_llama=True)
             sys.stderr.write(
                 f"[ai_daemon] ready on http://{args.host}:{args.port} "
-                f"(model={state.model_name}, llama=127.0.0.1:{args.llama_port})\n"
+                f"(model={state.model_name}, llama=127.0.0.1:{llama_port})\n"
             )
             sys.stderr.flush()
         except Exception as exc:

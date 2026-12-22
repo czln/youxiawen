@@ -154,7 +154,7 @@ struct Installation {
     }
   }
 
-  private func commit(_ newApp: URL?, model: LocalModel?, retireTo retired: URL? = nil) throws {
+  private func commit(_ newApp: URL?, model: LocalModel?, useGPU: Bool = true, retireTo retired: URL? = nil) throws {
     let uninstall = retired != nil
     let previous = location.installedApp
     let files = [location.plist, location.selection]
@@ -181,7 +181,7 @@ struct Installation {
           renamed = true
         }
       }
-      try location.configure(model)
+      try location.configure(model, useGPU: useGPU)
       if let previous, let retired {
         try fm.moveItem(at: previous, to: retired)
       }
@@ -208,7 +208,7 @@ struct Installation {
     notify()
   }
 
-  func install(model: LocalModel?, localFile: URL? = nil, deleteModels: Bool = false) throws -> InstallResult {
+  func install(model: LocalModel?, localFile: URL? = nil, deleteModels: Bool = false, useGPU: Bool = true) throws -> InstallResult {
     try locked {
       let stage = location.support.appendingPathComponent(".install-\(UUID().uuidString)")
       try StandaloneAI.ensureDirectory(stage)
@@ -232,7 +232,7 @@ struct Installation {
       progress.update(result.model == nil ? "正在配置纯拼音…" : "正在启用本地 AI…", nil, false)
       let previousApp = installed
       do {
-        try commit(newApp, model: result.model)
+        try commit(newApp, model: result.model, useGPU: useGPU)
       } catch {
         // Keep the original app if a failed swap could not be reversed.
         if error is RecoveryFailure {

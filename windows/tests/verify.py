@@ -118,7 +118,7 @@ def exercise_engine(app, env, mode, disable=None, *, stress=False, cuda=False):
                     engine.wait(timeout=5)
 
 
-def exercise_ai(app, work, env, mode, cuda):
+def exercise_ai(app, work, env, mode, cuda, expected_fallback=False):
     ai = app / "Resources/AI"
     python = [ai / "python/python.exe", "-I", "-B", "-S"]
     store = ai / "tools/model_store.py"
@@ -152,7 +152,7 @@ def exercise_ai(app, work, env, mode, cuda):
     response = run(*python, ai / "tools/worker.py", input=batch, capture_output=True, env=env)
     rows = [json.loads(line) for line in response.stdout.splitlines()]
     require(len(rows) == 4 and rows[0].get("ready"), "推理进程未就绪")
-    require(rows[0].get("backend") == ("cuda" if cuda else "cpu"), "未启用待测试的后端")
+    require(rows[0].get("backend") == ("cuda" if cuda and not expected_fallback else "cpu"), "未启用待测试的后端")
     require(rows[1].get("text", "").startswith("北京"), "真实续写未命中")
     require(rows[2].get("order", [0])[0] == 1 and sorted(rows[2]["order"]) == [0, 1, 2], "同音重排未命中")
     print(mode, rows[0]["backend"], "真实推理", rows[1]["text"], "重排", rows[2]["order"], flush=True)
@@ -164,7 +164,7 @@ def exercise_ai(app, work, env, mode, cuda):
                 and fallback[1].get("text", "").startswith("北京")
                 and fallback[2].get("order", [0])[0] == 1, "CUDA 不可用时 CPU 回退失败")
         print(mode, "模拟设备不可用，CPU 回退通过", flush=True)
-    exercise_engine(app, env, mode, [*python, store, "off"], cuda=cuda)
+    exercise_engine(app, env, mode, [*python, store, "off"], cuda=cuda and not expected_fallback)
     require(json.loads(settings.read_bytes())["model"] == "off", "关闭模型失败")
     require((folder / "Models" / entry["file"]).is_file(), "关闭模型时删除了权重")
     require(not list(folder.rglob("*.jsonl")), "不应产生 AI 输入历史")
@@ -176,12 +176,17 @@ def main():
     parser.add_argument("--cuda", action="store_true", help="验收带 CUDA 的包，推理测试需可用的 NVIDIA 显卡")
     parser.add_argument("--inference", nargs="+", choices=["light", "standard"], default=[])
     parser.add_argument("--scratch-dir", type=Path, default=OUT, help="验收临时目录的父目录（默认 build/windows）")
+    parser.add_argument("--expect-cpu-fallback", action="store_true", help="模拟无可用 GPU，验证 CUDA 包回退")
     args = parser.parse_args()
+    if args.expect_cpu_fallback and not args.cuda:
+        parser.error("--expect-cpu-fallback requires --cuda")
     with tempfile.TemporaryDirectory(dir=args.scratch_dir, prefix="验收 空间-") as test:
         work = Path(test)
         env = dict(os.environ, LOCALAPPDATA=str(work / "测试账户"), PYTHONPATH="", PYTHONHOME="")
         Path(env["LOCALAPPDATA"]).mkdir()
         env.pop("PSMODULEPATH", None)
+        if args.expect_cpu_fallback:
+            env["CUDA_VISIBLE_DEVICES"] = "-1"
         app = verify_files(work, args.cuda)
         run("powershell.exe", "-NoProfile", "-NonInteractive", "-File", app / "Setup.ps1", "-VerifyOnly", env=env)
         run(OUT / "x64/bin/rime_smoke.exe", "test", app / "rime.dll", app / "Resources/Profile",
@@ -189,7 +194,7 @@ def main():
         exercise_engine(app, env, "off", stress=args.stress)
         require(not (work / "测试账户/Youxiawen/Models").exists(), "默认输入时不应准备模型")
         for mode in args.inference:
-            exercise_ai(app, work, env, mode, args.cuda)
+            exercise_ai(app, work, env, mode, args.cuda, args.expect_cpu_fallback)
         print("Windows 成品验收通过", flush=True)
 
 
