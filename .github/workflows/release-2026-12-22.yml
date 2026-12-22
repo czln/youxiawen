@@ -1,0 +1,114 @@
+name: Build and publish v2026.12.22
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-2026-12-22.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: youxiawen-release-2026-12-22
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Build and verify Windows CPU and CUDA packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake --version
+          ninja --version
+          python -X utf8 -B windows/build.py
+          python -X utf8 -B windows/tests/verify.py
+          python -X utf8 -B windows/build.py --cuda
+          python -X utf8 -B windows/tests/verify.py --cuda
+          New-Item -ItemType Directory -Path release-assets
+          Copy-Item build/windows/Youxiawen-Windows-x64.zip release-assets/Youxiawen-Windows-0.2.1-x64-CPU.zip
+          Copy-Item build/windows/cuda/Youxiawen-Windows-x64.zip release-assets/Youxiawen-Windows-0.2.1-x64-CUDA.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: release-assets/*.zip
+          if-no-files-found: error
+          compression-level: 0
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - name: Build and verify macOS installer
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          python3 -B packaging/build.py
+          zsh packaging/tests/run.zsh
+          mkdir release-assets
+          cp "build/standalone/有下文-安装器.zip" release-assets/Youxiawen-macOS-0.9.2-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: release-assets/*.zip
+          if-no-files-found: error
+          compression-level: 0
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: v2026.12.22
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-release'
+          path: release-assets
+          merge-multiple: true
+      - name: Publish only after both platform verifications
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          test -s Youxiawen-Windows-0.2.1-x64-CPU.zip
+          test -s Youxiawen-Windows-0.2.1-x64-CUDA.zip
+          test -s Youxiawen-macOS-0.9.2-arm64.zip
+          sha256sum *.zip > SHA256SUMS
+          cat > ../release-notes.md <<'EOF'
+          ## 有下文 · 双平台开发预览
+          Windows 0.2.1（x64，包含 32/64 位 TSF 客户端）与 macOS 0.9.2（Apple Silicon，macOS 14+）。
+
+          ### 下载与安装
+          - Windows 普通版：Youxiawen-Windows-0.2.1-x64-CPU.zip。NVIDIA 用户可选 CUDA 版（支持 CPU 回退）。完整解压，先运行 Youxiawen/Youxiawen.exe 试打；系统输入法注册见包内 README 或 [Windows 指南](https://github.com/czln/youxiawen/blob/main/docs/windows.md)。组件未签名；若系统阻止注册，不要关闭安全策略。
+          - macOS：Youxiawen-macOS-0.9.2-arm64.zip。解压后打开有下文安装器，选择纯拼音或下载所需模型。当前为 ad-hoc 签名，未进行 Apple 公证；详见 [独立安装指南](https://github.com/czln/youxiawen/blob/main/docs/standalone.md)。
+          - 两个平台都可在不下载模型的情况下使用纯拼音。可选 AI 模型需按需下载。SHA256SUMS 用于校验下载完整性。
+
+          ### 验证范围
+          Windows 成品校验、隔离账户的纯拼音与 IPC 测试；macOS 安装器打包、签名、隔离安装与纯拼音测试。GitHub 托管环境不代表真实桌面或 NVIDIA GPU 兼容性认证。
+          EOF
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to replace published assets."
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --title "有下文 · Windows 0.2.1 / macOS 0.9.2" --draft --prerelease --notes-file ../release-notes.md
+          gh release upload "$RELEASE_TAG" *.zip SHA256SUMS
+          test "$(gh release view "$RELEASE_TAG" --json assets --jq '.assets | length')" = 4
+          gh release edit "$RELEASE_TAG" --draft=false
+          gh release view "$RELEASE_TAG" --json url,tagName,isDraft,isPrerelease,assets
