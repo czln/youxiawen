@@ -993,7 +993,7 @@ final class AICompletionClient {
         let endIdx = u16.index(u16.startIndex, offsetBy: relEnd)
         if let sPos = startIdx.samePosition(in: buf.recordableParagraph),
            let ePos = endIdx.samePosition(in: buf.recordableParagraph) {
-          let replaced = buf.recordableParagraph[..<sPos] + text + buf.recordableParagraph[ePos...]
+          let replaced = String(buf.recordableParagraph[..<sPos]) + text + String(buf.recordableParagraph[ePos...])
           if replaced.utf16.count > Self.maxRecordableUTF16 {
             buf.recordableParagraph = ""
             buf.recordableSentence = ""
