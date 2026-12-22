@@ -1,14 +1,14 @@
-name: Build and publish v0.10.1
+name: Package and publish v0.10.1 preview
 on:
   push:
-    branches: [main, feature/unified-installers-v0.10.1]
-    paths: ['.github/workflows/release-v0.10.1.yml', 'windows/tests/ci_verify.py']
+    branches: [main]
+    paths: ['.github/workflows/release-v0.10.1.yml']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: youxiawen-release-v0.10.1
-  cancel-in-progress: ${{ github.ref == 'refs/heads/feature/unified-installers-v0.10.1' }}
+  cancel-in-progress: false
 jobs:
   prepare:
     runs-on: ubuntu-latest
@@ -18,62 +18,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Pin the exact committed source
+          fetch-depth: 0
+      - name: Pin and check the exact previously tested Windows source
         id: source
         shell: bash
         run: |
           set -euo pipefail
           test ! -e .github/v0.10.1-source.patch
+          # One-time preview: the owner requested skipping the Mac functional
+          # suite. Reuse the verified Windows artifact only if product files
+          # are byte-for-byte unchanged from its tested revision.
+          git diff --exit-code d91489f8f8f7c631723256908ee6214b5566a4aa HEAD -- . ':(exclude).github/workflows/release-v0.10.1.yml'
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-  windows:
-    needs: prepare
-    runs-on: windows-2025
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          ref: ${{ needs.prepare.outputs.sha }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          architecture: x64
-      - name: Build and verify Windows CPU and CUDA packages
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          cmake --version
-          ninja --version
-          python -X utf8 -B -m unittest discover -s windows/tests -p test_package_installer.py
-          python -X utf8 -B -m unittest discover -s tools/tests -p test_private_server.py
-          python -X utf8 -B packaging/tests/fetch_light.py
-          python -X utf8 -B windows/build.py
-          python -X utf8 -B windows/tests/ci_verify.py --inference light
-          python -X utf8 -B windows/build.py --cuda
-          python -X utf8 -B windows/tests/ci_verify.py --cuda --expect-cpu-fallback --inference light
-          foreach ($directory in @('build/windows/Youxiawen', 'build/windows/cuda/Youxiawen')) {
-            foreach ($file in @('Youxiawen.exe', 'YouxiawenEngine.exe', 'YouxiawenTIP.dll', 'YouxiawenTIP32.dll')) {
-              $info = (Get-Item (Join-Path $directory $file)).VersionInfo
-              $actual = [Version]::new($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart)
-              if ($actual -ne [Version]'0.10.1.0' -or $info.ProductVersion -ne '0.10.1') { throw "Unexpected package version: $directory/$file $actual $($info.ProductVersion)" }
-              Write-Host "$directory/$file version $actual"
-            }
-          }
-          New-Item -ItemType Directory -Path release-assets
-          python -X utf8 -B windows/package_installer.py
-          Expand-Archive -LiteralPath build/windows/Youxiawen-Windows-Installer-x64.zip -DestinationPath installer-check
-          $setup = 'installer-check/Youxiawen-Installer/Setup.ps1'
-          foreach ($variant in @('CPU', 'CUDA')) {
-            powershell.exe -NoProfile -NonInteractive -File $setup -Backend $variant -VerifyOnly
-          }
-          Copy-Item build/windows/Youxiawen-Windows-Installer-x64.zip release-assets/Youxiawen-Windows-0.10.1-x64.zip
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-release
-          path: release-assets/*.zip
-          if-no-files-found: error
-          compression-level: 0
   macos:
     needs: prepare
     runs-on: macos-26
@@ -87,14 +43,12 @@ jobs:
         with:
           python-version: '3.12'
           architecture: arm64
-      - name: Build and verify macOS installer
+      - name: Build macOS preview installer and check package version
         shell: bash
         run: |
           test "$(uname -m)" = arm64
           python3 -B packaging/build.py
-          python3 -B -m unittest discover -s tools/tests -p test_private_server.py
-          python3 -B packaging/tests/fetch_light.py
-          zsh packaging/tests/run.zsh --backend-smoke "$PWD/build/models/Qwen3-0.6B-Base.Q4_K_M.gguf"
+          # Full functional suite intentionally skipped for this preview.
           python3 -B - <<'PYMAC'
           import io, plistlib, zipfile
           def check(z, name):
@@ -121,10 +75,11 @@ jobs:
           compression-level: 0
   publish:
     if: github.ref == 'refs/heads/main'
-    needs: [prepare, windows, macos]
+    needs: [prepare, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -133,10 +88,24 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: '*-release'
+          name: macos-release
           path: release-assets
-          merge-multiple: true
-      - name: Publish only after both platform verifications
+      - name: Download and verify the previously validated Windows artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/artifacts/17562109569/zip" > windows-artifact.zip
+          echo "d1985475c3030cdc771d3219a068f1e6120643e25d58d43df83f1f521a9de411  windows-artifact.zip" | sha256sum -c -
+          python3 -B - <<'PYWIN'
+          import pathlib, zipfile
+          name = "Youxiawen-Windows-0.10.1-x64.zip"
+          with zipfile.ZipFile("windows-artifact.zip") as z:
+              assert z.namelist() == [name], z.namelist()
+              with z.open(name) as src, pathlib.Path("release-assets", name).open("wb") as dst:
+                  import shutil
+                  shutil.copyfileobj(src, dst)
+          PYWIN
+      - name: Publish only after both platform installers exist
         shell: bash
         run: |
           set -euo pipefail
@@ -154,7 +123,8 @@ jobs:
           - 各平台模型按需下载并复用，自带锁定版本 llama-server，不改动系统现有推理程序。SHA256SUMS 用于校验下载完整性。
 
           ### 验证范围
-          两端成品版本、校验值、基础拼音、真实轻量模型 CPU 推理、后端选择、CUDA 不可用时回退及独立推理服务认证测试。托管环境未覆盖真实桌面安装注册和物理 NVIDIA/Metal GPU 加速。
+          Windows：此前相同源码的成品已通过真实轻量模型 CPU 推理、CUDA 不可用时回退、CPU/GPU 安装选择器、基础拼音、版本和校验值测试。
+          macOS：本次为构建预览，按授权跳过完整功能验收；保留构建、归档、签名和程序版本基本检查。CPU/GPU 选择及独立 llama-server 的真实 Mac 推理、完整安装和生命周期尚未验证。两端真实桌面安装注册和物理 NVIDIA/Metal GPU 加速均未覆盖。
           EOF
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             echo "Release already exists; refusing to replace published assets."
