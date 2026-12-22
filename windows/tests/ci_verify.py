@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 
 adv = c.WinDLL("advapi32", use_last_error=True)
 kernel = c.WinDLL("kernel32", use_last_error=True)
@@ -57,7 +56,11 @@ def elevated(token):
 
 
 def verify(args):
-    return subprocess.call([sys.executable, "-X", "utf8", "-B", str(Path(__file__).with_name("verify.py")), *args])
+    # All writable fixtures are created by the standard-token process in its
+    # own user Temp directory; the built packages are read-only test inputs.
+    scratch = Path(os.environ["LOCALAPPDATA"]) / "Temp"
+    scratch.mkdir(exist_ok=True)
+    return subprocess.call([sys.executable, "-X", "utf8", "-B", str(Path(__file__).with_name("verify.py")), *args, "--scratch-dir", str(scratch)])
 
 
 def main():
@@ -71,9 +74,8 @@ def main():
         if args and args[0] == "--child":
             if is_elevated:
                 raise RuntimeError("Child is still elevated; refusing to test")
-            with open(args[1], "w", encoding="utf-8") as log:
-                print("Verified child TokenElevation=0", file=log, flush=True)
-                return subprocess.call([sys.executable, "-X", "utf8", "-B", str(Path(__file__).with_name("verify.py")), *args[2:]], stdout=log, stderr=subprocess.STDOUT)
+            print("Verified child TokenElevation=0", flush=True)
+            return verify(args[1:])
         print("Hosted runner TokenElevation:", int(is_elevated), flush=True)
         if not is_elevated:
             return verify(args)
@@ -83,27 +85,22 @@ def main():
         try:
             if elevated(restricted):
                 raise RuntimeError("Restricted token is still elevated; refusing to test")
-            with tempfile.TemporaryDirectory(dir=Path.cwd() / "build/windows", prefix="ci-standard-") as tmp:
-                log = Path(tmp) / "verify.log"
-                command = c.create_unicode_buffer(subprocess.list2cmdline([sys.executable, "-X", "utf8", "-B", str(Path(__file__).resolve()), "--child", str(log), *args]))
-                startup = StartupInfo()
-                startup.cb = c.sizeof(startup)
-                process = ProcessInfo()
-                check(launch(restricted, sys.executable, command, None, None, False, 0, None, str(Path.cwd()), c.byref(startup), c.byref(process)))
-                try:
-                    if wait(process.hProcess, 600_000) != 0:
-                        terminate(process.hProcess, 1)
-                        raise RuntimeError("Standard-token verification timed out")
-                    status = w.DWORD()
-                    check(exit_code(process.hProcess, c.byref(status)))
-                    if log.exists():
-                        print(log.read_text(encoding="utf-8", errors="replace"), flush=True)
-                    else:
-                        raise RuntimeError("No standard-token verification log")
-                    return status.value
-                finally:
-                    close(process.hThread)
-                    close(process.hProcess)
+            command = c.create_unicode_buffer(subprocess.list2cmdline([sys.executable, "-X", "utf8", "-B", str(Path(__file__).resolve()), "--child", *args]))
+            startup = StartupInfo()
+            startup.cb = c.sizeof(startup)
+            process = ProcessInfo()
+            check(launch(restricted, sys.executable, command, None, None, False, 0, None, str(Path.cwd()), c.byref(startup), c.byref(process)))
+            try:
+                if wait(process.hProcess, 600_000) != 0:
+                    terminate(process.hProcess, 1)
+                    raise RuntimeError("Standard-token verification timed out")
+                status = w.DWORD()
+                check(exit_code(process.hProcess, c.byref(status)))
+                print("Standard-token verifier exit code:", status.value, flush=True)
+                return status.value
+            finally:
+                close(process.hThread)
+                close(process.hProcess)
         finally:
             close(restricted)
     finally:
