@@ -29,9 +29,9 @@ jobs:
           cmake --version
           ninja --version
           python -X utf8 -B windows/build.py
-          python -X utf8 -B windows/tests/verify.py
+          python -X utf8 -B windows/tests/ci_verify.py
           python -X utf8 -B windows/build.py --cuda
-          python -X utf8 -B windows/tests/verify.py --cuda
+          python -X utf8 -B windows/tests/ci_verify.py --cuda
           New-Item -ItemType Directory -Path release-assets
           Copy-Item build/windows/Youxiawen-Windows-x64.zip release-assets/Youxiawen-Windows-0.2.1-x64-CPU.zip
           Copy-Item build/windows/cuda/Youxiawen-Windows-x64.zip release-assets/Youxiawen-Windows-0.2.1-x64-CUDA.zip
