@@ -4,14 +4,27 @@
 
 **你写个开头，就有下文。**
 
-有下文是一款 macOS 中文拼音输入法。启用本地 AI 后，光标旁会显示灰色续写建议。按 Tab 接受，继续打字即可忽略。输入法还能根据上下文调整同音候选的顺序。
+有下文是一款中文拼音输入法。启用本地 AI 后，光标旁会显示灰色续写建议。按 Tab 接受，继续打字即可忽略。输入法还能根据上下文调整同音候选的顺序。
 
 | 平台 | 进度 |
 | --- | --- |
 | macOS | 支持 Apple Silicon，构建目标为 macOS 14 及以上。源码标签为 `macos-v0.9` |
-| Windows | 在 `feature/windows` 分支开发，尚无可安装版本 |
+| Windows | [x64 桌面开发预览](docs/windows.md)，可免注册试打，含 64 位和 32 位 TSF 客户端。尚未签名 |
 
-## 从源码构建
+## Windows 试打与构建
+
+在 x64 Windows 上准备 Python 3.12 或更高版本、CMake 和 Ninja。在 `feature/windows` 分支的项目根目录运行以下命令。
+
+```powershell
+python -X utf8 -B windows/build.py
+.\build\windows\Youxiawen\Youxiawen.exe
+```
+
+输入 `nihao` 时，拼音直接显示在输入框内，按空格上屏。输入 `shi` 会看到一行 9 个候选，按 `=` 翻页展开为三行，按 `-` 返回。单按左或右 Shift 切换中英文。试打无需管理员权限，默认使用离线拼音，可在同一窗口导入或下载本地模型。
+
+默认生成 `build/windows/Youxiawen-Windows-x64.zip`。使用 NVIDIA 显卡时，可运行 `python -X utf8 -B windows/build.py --cuda` 在 `build/windows/cuda` 下生成支持 GPU 推理与 CPU 回退的开发包。安装升级、同音词重排、性能测试和已知限制见 [Windows 指南](docs/windows.md)。
+
+## macOS 从源码构建
 
 请先准备 macOS SDK、Swift 工具链、CMake 和 Python 3.11 或更高版本。首次构建需要联网下载锁定的依赖并核对校验值。
 
@@ -27,7 +40,8 @@ python3 -B packaging/build.py
 
 ## 数据与隐私
 
-- 续写与重排在本机执行。启用 AI 后，服务会处理光标附近的文字。输入历史可能以明文保存在 `~/Library/Application Support/BlueRowsIME/ai_history.jsonl`，升级时会沿用。
+- 续写与重排在本机执行。启用 AI 后，服务会处理光标附近的文字。macOS 版输入历史可能以明文保存在 `~/Library/Application Support/BlueRowsIME/ai_history.jsonl`，升级时会沿用。
+- Windows 预览版不读写 AI 历史或个人语料。Rime 用户词频、设置和已选模型位于 `%LOCALAPPDATA%\Youxiawen`。
 - 切换到「纯拼音」可停用 AI 后台。下载模型和更新公共词库会分别访问 Hugging Face 与 GitHub。
 - 独立版不读取开发用的对话语料。运行测试不需要个人数据。开发者如需做本地评测，请先阅读[数据使用说明](eval/README.md)。
 

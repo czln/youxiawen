@@ -1,0 +1,26 @@
+#include <windows.h>
+101 ICON "@CMAKE_BINARY_DIR@/@ICON@.ico"
+#ifdef YXW_DESKTOP
+1 RT_MANIFEST "@CMAKE_CURRENT_SOURCE_DIR@/src/app.manifest"
+#endif
+1 VERSIONINFO
+FILEVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE @FILETYPE@
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "ProductName", L"\x6709\x4e0b\x6587 AI \x8f93\x5165\x6cd5\0"
+            VALUE "FileDescription", "@DESCRIPTION@\0"
+            VALUE "FileVersion", "@PROJECT_VERSION@\0"
+            VALUE "ProductVersion", "@PROJECT_VERSION@\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

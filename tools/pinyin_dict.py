@@ -11,11 +11,11 @@ import re
 from pathlib import Path
 
 if __package__:
-    from .ai_resources import BUNDLED, DEFAULT_DICT_PATH, RIME_USER_DIR
+    from .ai_resources import BUNDLED, DEFAULT_DICT_PATH, RIME_USER_DIR, SUPPORT
 else:
-    from ai_resources import BUNDLED, DEFAULT_DICT_PATH, RIME_USER_DIR
+    from ai_resources import BUNDLED, DEFAULT_DICT_PATH, RIME_USER_DIR, SUPPORT
 
-APP_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "BlueRowsIME"
+APP_SUPPORT_DIR = SUPPORT
 
 _TONE_STRIP_RE = re.compile(r"[0-9]")
 _YAML_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*\s*:")

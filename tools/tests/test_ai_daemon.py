@@ -103,6 +103,34 @@ class AIDaemonUnitTests(unittest.TestCase):
         self.assertEqual(ad.resolve_app_info("com.apple.Notes"), ("Notes", "notes"))
         self.assertEqual(ad.resolve_app_info("com.apple.mail"), ("Mail", "mail"))
 
+    def test_supersede_both_slots_only_in_same_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._make_state(Path(tmp), FakeDecoder())
+            state.supersede_pending("Youxiawen", "windows", 20)
+            _, source = ad.resolve_app_info("Youxiawen")
+            for stale in (state._is_stale, state._is_rerank_stale):
+                self.assertTrue(stale(f"{source}:windows", 19))
+                self.assertFalse(stale(f"{source}:windows", 20))
+                self.assertFalse(stale(f"{source}:other", 19))
+
+    def test_prefetch_and_provisional_keep_secret_guard_across_caret(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self._make_state(Path(tmp), FakeDecoder())
+            probes = []
+            state._probe_step1_probs = lambda *a, **kw: probes.append(a) or [("地", 0.85)]
+            query = {"req_id": 1, "prefix": "password=Sec", "suffix": "ret123456",
+                     "pinyin": "de", "candidates": ["的", "地"]}
+            for options in ({"prefetch_only": True}, {"left_only": True}, {}):
+                self.assertFalse(state.rerank(query, **options)["changed"])
+            self.assertFalse(probes)
+            query.update(prefix="他用手把门轻轻", suffix="关上了")
+            state.rerank(query, prefetch_only=True)
+            count = len(probes)
+            self.assertGreater(count, 0)
+            self.assertTrue(state.rerank(query, left_only=True)["changed"])
+            self.assertTrue(state.rerank(query)["changed"])
+            self.assertEqual(len(probes), count)
+
     def test_default_threshold_is_020(self):
         with tempfile.TemporaryDirectory() as tmp:
             dec = FakeDecoder(pred="打开设置页面确认", score=0.22)
@@ -202,7 +230,10 @@ class AIDaemonUnitTests(unittest.TestCase):
             self.assertTrue(ok["recorded"])
             self.assertEqual(ok["history_count"], 1)
             mode = stat.S_IMODE(hist_path.stat().st_mode)
-            self.assertEqual(mode, 0o600)
+            if sys.platform == "win32":
+                self.assertEqual(mode & 0o600, 0o600)  # ACLs are not exposed in st_mode.
+            else:
+                self.assertEqual(mode, 0o600)
             disk_text = hist_path.read_text(encoding="utf-8")
             self.assertIn(clean_sent, disk_text)
             for s in secrets:

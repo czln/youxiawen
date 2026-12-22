@@ -17,9 +17,9 @@ from pathlib import Path
 from typing import Collection, Iterator
 
 if __package__:
-    from .ai_resources import BUNDLED, DEFAULT_DICT_PATH, LEXICON, RIME_USER_DIR
+    from .ai_resources import BUNDLED, DEFAULT_DICT_PATH, LEXICON, RIME_USER_DIR, SUPPORT
 else:
-    from ai_resources import BUNDLED, DEFAULT_DICT_PATH, LEXICON, RIME_USER_DIR
+    from ai_resources import BUNDLED, DEFAULT_DICT_PATH, LEXICON, RIME_USER_DIR, SUPPORT
 
 MIN_WORD_LEN = 2
 MAX_WORD_LEN = 8
@@ -70,7 +70,7 @@ FALLBACK_VOCAB: frozenset[str] = frozenset({
 })
 
 _DEFAULT_VOCAB_CACHE: "CompactWordSet | None" = None
-_CACHE_DIR = Path.home() / "Library" / "Application Support" / "BlueRowsIME"
+_CACHE_DIR = SUPPORT
 
 
 class CompactWordSet:

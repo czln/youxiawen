@@ -5,8 +5,10 @@ Pure Python stdlib client for llama-server (plus GGUF v3 binary header vocab loa
 """
 from __future__ import annotations
 
+import bisect
 import collections
 import gc
+import hashlib
 import http.client
 import json
 import math
@@ -160,6 +162,27 @@ class VocabIndex:
     id_to_bytes: dict[int, bytes] = field(default_factory=dict)
     id_to_str: dict[int, str] = field(default_factory=dict)
     prefix_has_longer: set[str] = field(default_factory=set)
+    _sorted_tokens: list[bytes] = field(default_factory=list, repr=False, init=False)
+
+    def prepare_prefix_lookup(self) -> None:
+        if not self._sorted_tokens:
+            self._sorted_tokens = sorted(self.bytes_to_ids)
+
+    def prefix_ids(self, prefix: bytes, keep: bytes | None) -> set[int]:
+        """First tokens for an exact UTF-8 prefix followed by non-newline text."""
+        if not self._sorted_tokens or not prefix:
+            return set()
+        ids = set(self.ids_for_bytes(keep)) if keep else set()
+        start = bisect.bisect_left(self._sorted_tokens, prefix)
+        for i in range(start, len(self._sorted_tokens)):
+            raw = self._sorted_tokens[i]
+            if not raw.startswith(prefix):
+                break
+            if b"\n" not in raw:
+                ids.update(self.ids_for_bytes(raw))
+            if len(ids) > 128:
+                return set()  # Let the grammar handle broad prefixes.
+        return ids
 
     @classmethod
     def from_tokens(cls, tokens: dict[int, str] | list[str]) -> "VocabIndex":
@@ -399,6 +422,7 @@ class CompletionDecoder:
 
         self._http_mode: bool | None = None
         self._id_slot: int | None = merged.get("id_slot")
+        self._inference_cache = merged.get("inference_cache")
         self._tls = threading.local()
         self._tok_cache: collections.OrderedDict[str, list[dict]] = collections.OrderedDict()
         self._tok_cache_lock = threading.Lock()
@@ -431,6 +455,8 @@ class CompletionDecoder:
         port = int(self.server.port)
         body = json.dumps(payload).encode("utf-8")
         headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
+        if api_key := getattr(self.server, "api_key", None):
+            headers["Authorization"] = f"Bearer {api_key}"
         # Thread-local persistent HTTP/1.1 Keep-Alive connection with 1 auto-reconnect retry.
         for attempt in range(2):
             conn: http.client.HTTPConnection | None = getattr(self._tls, "conn", None)
@@ -549,7 +575,32 @@ class CompletionDecoder:
         if mode == "mock_rich":
             return self.server.completion(payload)
         if mode == "http":
-            return self._post_json("/completion", self._inject_slot(payload))
+            cache = self._inference_cache
+            if cache is None or not payload.get("cache_prompt"):
+                return self._post_json("/completion", self._inject_slot(payload))
+            probe = (payload.get("n_predict") == 1 and payload.get("n_probs", 0) > 1
+                     and payload.get("post_sampling_probs"))
+            if probe:
+                # We consume the distribution, never the sampled text. If a
+                # random sample ends in a newline, stop matching otherwise
+                # drops the whole distribution, including valid top choices.
+                payload = {**payload, "stop": []}
+            elif payload.get("temperature") != 0:
+                return self._post_json("/completion", self._inject_slot(payload))
+            # A longer spelling can select the same Han head. Reuse its
+            # probability probe or greedy continuation across slots, but
+            # never the final scoring, pinyin match or user-visible choice.
+            key_data = {k: v for k, v in payload.items() if k != "id_slot"}
+            key = hashlib.sha256(json.dumps(key_data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            hit = cache.get(key)
+            if hit is not None:
+                return hit
+            result = self._post_json("/completion", self._inject_slot(payload))
+            if result.get("completion_probabilities") and not result.get("error") and not result.get("truncated"):
+                cache.put(key, {"content": result.get("content", ""),
+                                "stop_type": result.get("stop_type"),
+                                "completion_probabilities": result["completion_probabilities"]})
+            return result
         # Fallback to server.complete(prompt, n_predict, stop, cache_prompt=...)
         r = self.server.complete(
             payload["prompt"],
@@ -663,6 +714,43 @@ class CompletionDecoder:
         return backups
 
     # ---------------------------------------------------------------- step-1 probes
+
+    def _restricted_probe(self, payload: dict, ids: set[int]) -> dict:
+        """Obtain one probability table over a known, small set of tokens.
+
+        A uniform logit offset preserves relative odds within the set. Only
+        accept the fast path when the server returns exactly those IDs after
+        top-k. Missing tokens (including partial UTF-8), unsupported options
+        and truncated responses all fall back to the original grammar.
+        """
+        if self._inference_cache is not None and 1 < len(ids) <= 128:
+            fast = {**payload, "top_k": len(ids), "n_probs": len(ids),
+                    "logit_bias": [[i, 64.0] for i in sorted(ids)]}
+            del fast["grammar"]
+            try:
+                result = self._raw_completion(fast)
+                cps = result.get("completion_probabilities") or []
+                entries = cps[0].get("top_probs", []) if cps else []
+                if (not result.get("error") and not result.get("truncated")
+                        and len(entries) == len(ids) and {e.get("id") for e in entries} == ids
+                        and all(0 <= e.get("prob", -1) <= 1 for e in entries)
+                        and abs(sum(e["prob"] for e in entries) - 1) < 1e-4):
+                    # Never mutate an entry shared with the inference cache.
+                    row = {**cps[0], "top_probs": entries[:payload["n_probs"]]}
+                    return {**result, "completion_probabilities": [row]}
+            except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+                pass
+        return self._raw_completion(payload)
+
+    def probe_choices(self, payload: dict, choices: list[str]) -> dict:
+        # A valid first token can also end inside a character or a multi-token
+        # word. Include every byte prefix in the model's vocabulary.
+        ids: set[int] = set()
+        for word in choices:
+            raw = word.encode("utf-8")
+            for end in range(1, len(raw) + 1):
+                ids.update(self.vocab.ids_for_bytes(raw[:end]))
+        return self._restricted_probe(payload, ids)
 
     def _probe_unhealed_step1(self, prompt: str, cache_prompt: bool, scale: float = 1.0) -> list[_Step1Cand]:
         if scale <= 0.0:
@@ -800,7 +888,8 @@ class CompletionDecoder:
         if ban:
             payload["logit_bias"] = ban
         try:
-            d = self._raw_completion(payload)
+            ids = self.vocab.prefix_ids(tail_b, keep_bytes) if self._inference_cache is not None else set()
+            d = self._restricted_probe(payload, ids)
         except Exception:
             return []
         cps = d.get("completion_probabilities", [])
@@ -1074,9 +1163,8 @@ class CompletionDecoder:
 
         branch_base = prompt[:-cand.healed_chars] if cand.healed_chars > 0 else prompt
         rollout_prompt = branch_base + cand.full_token
-        d = self._raw_completion({
+        payload = {
             "prompt": rollout_prompt,
-            "n_predict": self.n_predict - 1,
             "temperature": 0.0,
             "top_k": 1,
             "n_probs": 1,
@@ -1084,16 +1172,30 @@ class CompletionDecoder:
             "stop": self._sentence_stops(),
             "cache_prompt": cache_prompt,
             "seed": self.seed,
-        })
-        rem_raw = d.get("content", "")
-        raw = cand.suffix + rem_raw
-        pieces = [cand.suffix]
-        lps = [lp0]
-        for cp in d.get("completion_probabilities", []):
-            lp = min(0.0, float(cp.get("logprob", float("-inf"))))
-            lps.append(lp)
-            ts = self._tok_entry_str(cp)
-            pieces.append(ts if ts is not None else "")
+        }
+        # The branch score uses at most four tokens. If the normal confidence
+        # cut is already final after four, the rest cannot affect the answer.
+        # Otherwise use the full original prompt and budget (no re-tokenizing
+        # partial output, including split UTF-8 and punctuation at the edge).
+        full = self.n_predict - 1
+        staged = cache_prompt and self._inference_cache is not None and self.ext_bar > 0 and full > 3
+        for budget in ((3, full) if staged else (full,)):
+            d = self._raw_completion({**payload, "n_predict": budget})
+            raw = cand.suffix + d.get("content", "")
+            pieces, lps = [cand.suffix], [lp0]
+            for cp in d.get("completion_probabilities", []):
+                lps.append(min(0.0, float(cp.get("logprob", float("-inf")))))
+                pieces.append(self._tok_entry_str(cp) or "")
+            if budget == full or d.get("stop_type") in ("word", "eos"):
+                break
+            if len(pieces) == 4 and all(pieces):
+                if any(SENT_END_RE.search(p) for p in pieces):
+                    break
+                # A comma can still be rescued by the next token. Only stop
+                # if even a certain continuation would be discarded.
+                _, kept, _ = self._apply_truncation(raw, pieces, lps, next_probability=1.0)
+                if len(kept) < len(pieces):
+                    break
 
         sent_pieces, sent_lps = self._trim_at_sentence_end(pieces, lps)
         pred, kept_lps, kept_pieces = self._apply_truncation(raw, sent_pieces, sent_lps)
@@ -1112,6 +1214,8 @@ class CompletionDecoder:
         raw: str,
         pieces: list[str],
         lps: list[float],
+        *,
+        next_probability: float = 0.0,
     ) -> tuple[str, list[float], list[str]]:
         """Truncate at first sentence terminator [。！？!?；;\\n] and apply ext_bar trailing confidence cut."""
         if not pieces or len(pieces) != len(lps):
@@ -1153,7 +1257,7 @@ class CompletionDecoder:
                 next_p = (
                     math.exp(lps[i + 1])
                     if (i + 1 < len(lps) and pieces[i + 1] and not SENT_END_RE.match(pieces[i + 1]) and lps[i + 1] > -60.0)
-                    else 0.0
+                    else (next_probability if i + 1 == len(lps) else 0.0)
                 )
                 after_cl = eff_piece[m_cl.end() :]
                 has_after_in_same_tok = bool(after_cl)

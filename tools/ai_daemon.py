@@ -10,9 +10,9 @@ from __future__ import annotations
 import argparse
 import collections
 import contextlib
-import fcntl
 import gc
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -20,14 +20,20 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Iterator
+
+if os.name == "nt":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+else:
+    import fcntl
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
@@ -45,7 +51,7 @@ ROOT = TOOLS_DIR.parent
 DEFAULT_MODEL = ROOT / "models" / "Qwen3-1.7B-Base.Q4_K_M.gguf"
 DEFAULT_LIGHT_MODEL = ROOT / "models" / "Qwen3-0.6B-Base.Q4_K_M.gguf"
 DEFAULT_CORPUS = None if ai_resources.BUNDLED else ROOT / "data" / "corpus.jsonl"
-DEFAULT_HISTORY = Path.home() / "Library" / "Application Support" / "BlueRowsIME" / "ai_history.jsonl"
+DEFAULT_HISTORY = ai_resources.SUPPORT / "ai_history.jsonl"
 DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_PORT = 18181
 DEFAULT_LLAMA_PORT = 18180
@@ -176,13 +182,62 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 def _get_history_rlock(path: Path) -> tuple[str, threading.RLock]:
-    key = str(path.resolve())
+    key = os.path.normcase(str(path.resolve()))
     with _HISTORY_LOCKS_GUARD:
         lock = _HISTORY_LOCKS.get(key)
         if lock is None:
             lock = threading.RLock()
             _HISTORY_LOCKS[key] = lock
     return key, lock
+
+
+def _private_file(fd: int) -> None:
+    # Windows files inherit the per-user directory's ACL. chmod on Windows
+    # only toggles the read-only attribute, it cannot grant POSIX permissions.
+    if os.name != "nt":
+        os.fchmod(fd, 0o600)
+
+
+def _lock_sibling(fd: int, acquire: bool) -> None:
+    if os.name == "nt":
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_LOCK if acquire else msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX if acquire else fcntl.LOCK_UN)
+
+
+def _open_for_scrub(path: Path) -> int:
+    if os.name != "nt":
+        return os.open(path, os.O_RDONLY)
+    # Keep the old file readable across ReplaceFileW so the residual-write
+    # drain below works on NTFS as well. The CRT defaults exclude SHARE_DELETE.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    handle = create(str(path), 0x80000000, 1 | 2 | 4, None, 3, 0x80, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+        raise
+
+
+def _replace_history(src: Path, dst: Path) -> None:
+    if os.name != "nt":
+        os.replace(src, dst)
+        return
+    # MoveFileEx (os.replace) cannot overwrite a file held open by the
+    # drain reader. ReplaceFile also preserves the destination's Windows ACL.
+    replace = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
+    replace.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                        wintypes.DWORD, wintypes.LPVOID, wintypes.LPVOID)
+    replace.restype = wintypes.BOOL
+    if not replace(str(dst), str(src), None, 0, None, None):
+        raise ctypes.WinError(ctypes.get_last_error())
 
 
 @contextlib.contextmanager
@@ -200,8 +255,8 @@ def _history_file_lock(path: Path) -> Iterator[None]:
             lock_path = path.with_name(f".{path.name}.lock")
             lfd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
             try:
-                os.fchmod(lfd, 0o600)
-                fcntl.flock(lfd, fcntl.LOCK_EX)
+                _private_file(lfd)
+                _lock_sibling(lfd, True)
             except BaseException:
                 os.close(lfd)
                 raise
@@ -216,7 +271,7 @@ def _history_file_lock(path: Path) -> Iterator[None]:
                 lfd = fds.pop(key, None)
                 if lfd is not None:
                     try:
-                        fcntl.flock(lfd, fcntl.LOCK_UN)
+                        _lock_sibling(lfd, False)
                     finally:
                         os.close(lfd)
             else:
@@ -311,14 +366,14 @@ def _filter_history_lines(raw_bytes: bytes) -> tuple[list[str], int]:
 
 
 def scrub_history_file(path: Path) -> tuple[int, int]:
-    """Atomic 0600 scrub of sensitive lines under sibling lock with residual-inode drain.
+    """Atomically scrub sensitive lines under sibling lock with residual-inode drain.
 
     Returns `(kept_count, dropped_count)`.
     """
     with _history_file_lock(path):
         if not path.exists():
             return 0, 0
-        orig_fd = os.open(str(path), os.O_RDONLY)
+        orig_fd = _open_for_scrub(path)
         try:
             chunks: list[bytes] = []
             while True:
@@ -328,18 +383,20 @@ def scrub_history_file(path: Path) -> tuple[int, int]:
                 chunks.append(b)
             kept_lines, dropped = _filter_history_lines(b"".join(chunks))
 
-            tmp = path.with_name(f".{path.name}.scrub.{os.getpid()}")
-            tmp_fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            tmp_fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.scrub.")
+            tmp = Path(tmp_name)
             try:
-                os.fchmod(tmp_fd, 0o600)
-                if kept_lines:
-                    _write_all(tmp_fd, ("\n".join(kept_lines) + "\n").encode("utf-8"))
+                try:
+                    _private_file(tmp_fd)
+                    if kept_lines:
+                        _write_all(tmp_fd, ("\n".join(kept_lines) + "\n").encode("utf-8"))
+                finally:
+                    os.close(tmp_fd)
+                _replace_history(tmp, path)
             finally:
-                os.close(tmp_fd)
-            os.replace(tmp, path)
-            os.chmod(path, 0o600)
+                tmp.unlink(missing_ok=True)
 
-            # Drain any records appended to the original inode between initial read and os.replace().
+            # Drain any records appended to the old file between read and replacement.
             res_chunks: list[bytes] = []
             while True:
                 b = os.read(orig_fd, 65536)
@@ -352,7 +409,7 @@ def scrub_history_file(path: Path) -> tuple[int, int]:
                 if res_kept:
                     app_fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                     try:
-                        os.fchmod(app_fd, 0o600)
+                        _private_file(app_fd)
                         _write_all(app_fd, ("\n".join(res_kept) + "\n").encode("utf-8"))
                     finally:
                         os.close(app_fd)
@@ -391,9 +448,14 @@ def select_auto_model_path() -> Path:
     """Select Qwen3-1.7B-Base when RAM >= 20 GB, else Qwen3-0.6B-Base if present."""
     mem_gb = 0.0
     try:
-        out = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=2)
-        if out.returncode == 0 and out.stdout.strip().isdigit():
-            mem_gb = int(out.stdout.strip()) / (1024 ** 3)
+        if os.name == "nt":
+            kib = ctypes.c_ulonglong()
+            if ctypes.WinDLL("kernel32").GetPhysicallyInstalledSystemMemory(ctypes.byref(kib)):
+                mem_gb = kib.value / (1024 ** 2)
+        else:
+            out = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=2)
+            if out.returncode == 0 and out.stdout.strip().isdigit():
+                mem_gb = int(out.stdout.strip()) / (1024 ** 3)
     except Exception:
         mem_gb = 0.0
     if mem_gb >= 20.0 and DEFAULT_MODEL.exists():
@@ -401,6 +463,10 @@ def select_auto_model_path() -> Path:
     if DEFAULT_LIGHT_MODEL.exists():
         return DEFAULT_LIGHT_MODEL
     return DEFAULT_MODEL
+
+
+class LlamaStartupError(RuntimeError):
+    """A verified server process exited or timed out before becoming ready."""
 
 
 class LocalLlamaServer:
@@ -417,8 +483,10 @@ class LocalLlamaServer:
         n_gpu_layers: int = 99,
         seed: int = 42,
         log_path: Path | None = None,
+        api_key: str | None = None,
     ):
         self.model_path = Path(model_path)
+        self.api_key = api_key
         self.port = int(port)
         self.cfg = {
             "ctx_size": int(ctx_size),
@@ -436,8 +504,11 @@ class LocalLlamaServer:
 
     def is_healthy(self, timeout: float = 1.0) -> bool:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=timeout) as r:
-                return json.loads(r.read()).get("status") == "ok"
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)) as conn:
+                headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+                conn.request("GET", "/health", headers=headers)
+                response = conn.getresponse()
+                return response.status == 200 and json.loads(response.read()).get("status") == "ok"
         except Exception:
             return False
 
@@ -472,18 +543,34 @@ class LocalLlamaServer:
                 "--seed", str(self.cfg["seed"]),
                 "--no-webui",
             ]
-            self.proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT)
+            options = {}
+            if self.api_key:
+                # Keep the temporary key out of command lines and ignore ambient
+                # llama.cpp settings that could enable logging or external RPC.
+                options["env"] = {k: v for k, v in os.environ.items()
+                                  if not k.upper().startswith(("LLAMA_", "GGML_"))}
+                options["env"]["LLAMA_API_KEY"] = self.api_key
+                cmd.append("--no-slots")
+            if os.name == "nt":
+                options["creationflags"] = subprocess.CREATE_NO_WINDOW
+            self.proc = self._launch(cmd, out, **options)
 
-        deadline = time.time() + wait_timeout
-        while time.time() < deadline:
+        self._wait_ready(wait_timeout)
+
+    def _wait_ready(self, wait_timeout: float) -> None:
+        deadline = time.monotonic() + wait_timeout
+        while time.monotonic() < deadline:
             if self.proc is None or self.proc.poll() is not None:
                 rc = self.proc.returncode if self.proc else -1
-                raise RuntimeError(f"llama-server exited early (code {rc})")
-            if self.is_healthy(1.0):
+                raise LlamaStartupError(f"llama-server exited early (code {rc})")
+            if self.is_healthy(0.15 if os.name == "nt" else 1.0):
                 return
-            time.sleep(0.25)
+            time.sleep(0.05 if os.name == "nt" else 0.25)
         self.stop()
-        raise RuntimeError(f"llama-server did not become healthy in {wait_timeout}s")
+        raise LlamaStartupError(f"llama-server did not become healthy in {wait_timeout}s")
+
+    def _launch(self, cmd: list[str], out, **options) -> subprocess.Popen:
+        return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **options)
 
     def _stop_locked(self) -> None:
         if self.proc is not None and self.proc.poll() is None:
@@ -558,6 +645,7 @@ class DaemonState:
         pinyin_matcher: PinyinMatcher | None = None,
         decoder_cfg: dict | None = None,
         idle_unload_sec: float = DEFAULT_IDLE_UNLOAD_SEC,
+        parallel_rerank: bool = False,
     ):
         self.model_path = Path(model_path)
         self.model_name = self._derive_model_name(self.model_path)
@@ -590,6 +678,11 @@ class DaemonState:
         self._ready = False
         self._ready_lock = threading.Lock()
         self._gpu_lock = threading.Lock()
+        # The Windows broker owns the server lifetime and reserves a separate
+        # llama.cpp slot for short ranking probes. Other callers stay serialized.
+        self._parallel_rerank = (parallel_rerank and
+                                 (getattr(llama_server, "cfg", {}) or {}).get("n_parallel", 1) >= 2)
+        self._rank_lock = threading.Lock() if self._parallel_rerank else self._gpu_lock
         self._mem_lock = threading.Lock()
         self._record_io_lock = threading.Lock()
         self._latest_req_lock = threading.Lock()
@@ -597,6 +690,9 @@ class DaemonState:
         self._latest_rerank_req_by_session: dict[str, int] = {}
         self._cache = _LRUCache()
         self._step1_cache = _LRUCache(max_size=128, ttl_sec=30.0)
+        self._inference_cache = _LRUCache(max_size=48, ttl_sec=5.0)
+        if self._parallel_rerank:
+            self._decoder_cfg["inference_cache"] = self._inference_cache
 
         # Load segmentation dictionary once (gracefully falls back to built-in vocab).
         self._seg_vocab = vocab_loader() if vocab_loader else cw.load_vocab()
@@ -655,6 +751,9 @@ class DaemonState:
                 self._decoder_cfg,
                 model_path=self.model_path if self.model_path.exists() else None,
             )
+        if self._parallel_rerank and hasattr(built_dec, "get_fim_special_ids"):
+            # One-time token lookup before two slots can request FIM together.
+            built_dec.get_fim_special_ids()
         with self._ready_lock:
             self._decoder = built_dec
             self._last_activity = time.monotonic()
@@ -772,6 +871,13 @@ class DaemonState:
         if not words:
             return text[:1]
         return lead_ws + words[0]
+
+    def supersede_pending(self, app: str, session: str, req_id: int) -> None:
+        """A new keystroke invalidates queued work in both local inference slots."""
+        _, source = resolve_app_info(app)
+        key = f"{source}:{session}"
+        self._register_req_id(key, req_id)
+        self._register_rerank_req_id(key, req_id)
 
     def _register_req_id(self, session_key: str, req_id: int) -> None:
         if req_id <= 0:
@@ -913,7 +1019,7 @@ class DaemonState:
             with self._record_io_lock, _history_file_lock(self.history_path):
                 fd = os.open(self.history_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 try:
-                    os.fchmod(fd, 0o600)
+                    _private_file(fd)
                     prev_size = os.fstat(fd).st_size
                     # Roll back only an attempted append, never a failed metadata operation.
                     try:
@@ -940,6 +1046,7 @@ class DaemonState:
             hist_count = self._live_history_count
             self._cache.clear()
             self._step1_cache.clear()
+            self._inference_cache.clear()
             if need_rebuild:
                 snap_records = list(self._corpus_records)
                 snap_len = len(snap_records)
@@ -960,6 +1067,7 @@ class DaemonState:
                 self._mem_version += 1
                 self._cache.clear()
                 self._step1_cache.clear()
+                self._inference_cache.clear()
 
         return {
             "recorded": True,
@@ -1087,17 +1195,26 @@ class DaemonState:
         is_rerank: bool = False,
         n_probs: int = 256,
     ) -> list[tuple[str, float]] | None:
-        """Fetch top-N step-1 probabilities from shared `_step1_cache` or GPU under `_gpu_lock`.
+        """Fetch top-N step-1 probabilities from cache or under the corresponding slot lock.
 
-        Pins `/predict` to `id_slot=0` and `/rerank` to `id_slot=1` when `n_parallel >= 2`.
+        Slot 0 handles completions. Ranking probes use slot 1 and can
+        keep FIM inputs in slot 2 to avoid evicting a long left context.
         """
+        if self._parallel_rerank:
+            # Identical first-token probes can be shared by prediction and
+            # ranking, including FIM. Match the actual input and probability count.
+            encoded = json.dumps(prompt, separators=(",", ":")).encode()
+            cache_key = f"probe|{n_probs}|{hashlib.sha256(encoded).hexdigest()}"
         cached = self._step1_cache.get(cache_key)
         if cached is not None and "probs" in cached:
             return list(cached["probs"])
 
         stale_fn = self._is_rerank_stale if is_rerank else self._is_stale
         slot = 1 if is_rerank else 0
-        with self._gpu_lock:
+        if (self._parallel_rerank and is_rerank and isinstance(prompt, list) and
+                self.llama_server.cfg.get("n_parallel", 1) >= 3):
+            slot = 2
+        with self._rank_lock if is_rerank else self._gpu_lock:
             if stale_fn(session_key, req_id):
                 return None
             cached2 = self._step1_cache.get(cache_key)
@@ -1107,6 +1224,28 @@ class DaemonState:
             if probs:
                 self._step1_cache.put(cache_key, {"probs": probs})
             return probs
+
+    def _rank_fim_probs(
+        self, prompt: str, line_suffix: str, key: str, session_key: str, req_id: int,
+    ) -> list[tuple[str, float]] | None:
+        # Avoid two HTTP /tokenize calls on every letter after a successful
+        # mid-line prefetch. Store only the short-lived probability table.
+        if self._parallel_rerank:
+            encoded = json.dumps([prompt, line_suffix], separators=(",", ":")).encode()
+            key = "rank-fim|" + hashlib.sha256(encoded).hexdigest()
+            hit = self._step1_cache.get(key)
+            if hit is not None:
+                return list(hit["probs"])
+        builder = getattr(self._decoder, "build_fim_token_ids", None)
+        ids = builder(prompt, line_suffix) if builder else None
+        fim = ids if ids is not None else f"<|fim_prefix|>{prompt}<|fim_suffix|>{line_suffix}<|fim_middle|>"
+        probs = self._get_step1_probs(
+            prompt=fim, cache_key=f"rrfim{int(ids is not None)}|{key}",
+            session_key=session_key, req_id=req_id, is_rerank=True, n_probs=256,
+        )
+        if self._parallel_rerank and probs:
+            self._step1_cache.put(key, {"probs": probs})
+        return probs
 
     def _predict_composing(
         self,
@@ -1817,7 +1956,7 @@ class DaemonState:
             out["warming_up"] = True
         return out
 
-    def rerank(self, payload: dict) -> dict:
+    def rerank(self, payload: dict, *, prefetch_only: bool = False, left_only: bool = False) -> dict:
         """Context-aware local LLM + L2 homophone candidate reranking (`POST /rerank`)."""
         t0 = time.perf_counter()
         req_id = int(payload.get("req_id", 0) or 0)
@@ -1830,7 +1969,7 @@ class DaemonState:
         session_key = f"{source}:{session}"
         self._register_rerank_req_id(session_key, req_id)
 
-        if len(req_candidates) < 2:
+        if not prefetch_only and len(req_candidates) < 2:
             return self._rerank_identity(req_candidates, req_id, t0)
         if not self._ensure_awake_async() or self._decoder is None:
             return self._rerank_identity(
@@ -1855,6 +1994,16 @@ class DaemonState:
         in_msg = "\n".join(strip_list_marker(line) for line in raw_in_msg.splitlines())
         line_suf_clean = strip_list_marker(line_suffix)
 
+        if self._parallel_rerank and line_suf_clean.strip():
+            # For an insertion inside a paragraph, match the same line on
+            # both sides of the caret. Validate the whole field above first.
+            # Leave completion and empty-line ranking their full context.
+            boundary = max(raw_prefix.rfind("\r"), raw_prefix.rfind("\n"))
+            if boundary >= 0:
+                active = strip_list_marker(raw_prefix[boundary + 1:])
+                if active.strip():
+                    prefix = active
+
         with self._mem_lock:
             mem = self._memory
             mem_ver = self._mem_version
@@ -1871,8 +2020,8 @@ class DaemonState:
         if not prefix.strip() and not in_msg.strip() and not history and not line_suf_clean.strip():
             return self._rerank_identity(req_candidates, req_id, t0)
 
-        c0 = req_candidates[0].strip()
-        if not c0 or not self._is_pure_han(c0):
+        c0 = req_candidates[0].strip() if req_candidates else ""
+        if not prefetch_only and (not c0 or not self._is_pure_han(c0)):
             return self._rerank_identity(req_candidates, req_id, t0)
 
         target_len = len(c0)
@@ -1880,7 +2029,7 @@ class DaemonState:
             i for i, c in enumerate(req_candidates[:9])
             if self._is_pure_han(c.strip()) and len(c.strip()) == target_len
         ][:6]
-        if len(eligible) < 2:
+        if not prefetch_only and len(eligible) < 2:
             return self._rerank_identity(req_candidates, req_id, t0)
 
         if self._is_rerank_stale(session_key, req_id):
@@ -1898,7 +2047,9 @@ class DaemonState:
             "prefix": prefix,
             "suffix": full_suffix,
         }
-        has_inline_suf = bool(line_suf_clean.strip())
+        # Windows may ask for a provisional order while the more expensive
+        # FIM probe runs. Always sanitize both sides of the caret first.
+        has_inline_suf = not left_only and bool(line_suf_clean.strip())
         examples = mem.retrieve(case, top_k=4, max_chars=280)
         # For /rerank, use clean ctx prompt (history + in_msg + prefix) without noisy L1 unrelated
         # historical snippets polluting the top-256 next-token distribution! Personal L1/L2 memory
@@ -1928,27 +2079,9 @@ class DaemonState:
         fim_exact_probs: dict[int, float] = {}
         fim_merged_probs: dict[int, float] = {}
         if has_inline_suf:
-            tok_ids = (
-                self._decoder.build_fim_token_ids(prompt, line_suffix)
-                if hasattr(self._decoder, "build_fim_token_ids")
-                else None
-            )
-            fim_prompt: str | list[int]
-            if tok_ids is not None:
-                fim_prompt = tok_ids
-                rr_fim_mode = "rrfim1"
-            else:
-                fim_prompt = f"<|fim_prefix|>{prompt}<|fim_suffix|>{line_suffix}<|fim_middle|>"
-                rr_fim_mode = "rrfim0"
-            fim_key = f"{rr_fim_mode}|{self._cache_key(source, session, history, in_msg, prefix, suffix=line_suffix, mem_version=mem_ver)}"
-            fim_step1 = self._get_step1_probs(
-                prompt=fim_prompt,
-                cache_key=fim_key,
-                session_key=session_key,
-                req_id=req_id,
-                is_rerank=True,
-                n_probs=256,
-            )
+            fim_key = self._cache_key(source, session, history, in_msg, prefix,
+                                      suffix=line_suffix, mem_version=mem_ver)
+            fim_step1 = self._rank_fim_probs(prompt, line_suffix, fim_key, session_key, req_id)
             if fim_step1 is None:
                 return self._rerank_identity(req_candidates, req_id, t0, stale=True)
             suf_lstrip = line_suffix.lstrip()
@@ -1965,12 +2098,29 @@ class DaemonState:
                 fim_exact_probs[idx] = exact_m
                 fim_merged_probs[idx] = merged_m
 
+        if prefetch_only:
+            # Ranking also checks tokens which span the last one or two Han
+            # characters and the next syllable. Prepare those distributions
+            # while the user is still typing the next word.
+            for m in (1, 2):
+                tail = prefix[-m:]
+                if len(tail) == m and self._is_pure_han(tail) and prompt.endswith(tail):
+                    self._get_step1_probs(prompt=prompt[:-m], cache_key=f"{step1_key}|heal:{m}",
+                                          session_key=session_key, req_id=req_id, is_rerank=True)
+            return self._rerank_identity(req_candidates, req_id, t0)
+
         # 1. Direct single-token probabilities
         p_llm: dict[int, float] = {}
         for idx in eligible:
             c = req_candidates[idx].strip()
             p_l2r = step1_map.get(c, 0.0)
             if has_inline_suf:
+                if self._parallel_rerank and len(c) == 1:
+                    # The ordinary next-token distribution can also contain
+                    # a whole word that bridges the caret (时 + 间 => 时间).
+                    # Reuse the same weight as for merged FIM tokens.
+                    p_l2r += 1.5 * sum(p for tok, p in step1 if len(tok) > 1 and tok.startswith(c)
+                                       and line_suffix.startswith(tok[1:]))
                 # Qwen3-1.7B-Base `<|fim_middle|>` has a strong bare-token stopword prior (e.g. "的"),
                 # whereas merged right-boundary tokens (e.g. "的态度") are a crisp high-precision signal.
                 # Combine L2R with damped exact FIM + strong merged right-boundary evidence.
@@ -1993,7 +2143,7 @@ class DaemonState:
                 # candidates are outside top-256, e.g. empty-prefix or multi-char tech words).
                 c_prompt: str | list[int] = prompt
                 try:
-                    with self._gpu_lock:
+                    with self._rank_lock:
                         if self._is_rerank_stale(session_key, req_id):
                             return self._rerank_identity(req_candidates, req_id, t0, stale=True)
                         payload_c: dict = {
@@ -2013,7 +2163,11 @@ class DaemonState:
                             srv_cfg = getattr(self._decoder.server, "cfg", None) or {}
                             if int(srv_cfg.get("n_parallel", 1)) >= 2:
                                 payload_c["id_slot"] = 1
-                        resp_c = self._decoder._raw_completion(payload_c)  # noqa: SLF001
+                        if self._parallel_rerank and isinstance(self._decoder, CompletionDecoder):
+                            words = [req_candidates[i].strip() for i in eligible]
+                            resp_c = self._decoder.probe_choices(payload_c, words)
+                        else:
+                            resp_c = self._decoder._raw_completion(payload_c)  # noqa: SLF001
                     cps_c = resp_c.get("completion_probabilities") or []
                     entries_c = (cps_c[0].get("top_probs") or cps_c[0].get("top_logprobs") or []) if cps_c else []
                     choice_probs = {}
@@ -2023,7 +2177,8 @@ class DaemonState:
                             continue
                         pv = float(e.get("prob", 0.0)) if "prob" in e else math.exp(float(e.get("logprob", -30.0)))
                         choice_probs[tok_s] = choice_probs.get(tok_s, 0.0) + pv
-                    self._step1_cache.put(choice_key, {"choice": choice_probs})
+                    if choice_probs:
+                        self._step1_cache.put(choice_key, {"choice": choice_probs})
                 except Exception:
                     choice_probs = {}
             if choice_probs:

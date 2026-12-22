@@ -1,0 +1,528 @@
+#include "tsf.h"
+#include "composition.h"
+#include "input.h"
+#include "panel.h"
+#include <commctrl.h>
+#include <inputscope.h>
+
+namespace yxw {
+namespace {
+constexpr GUID kInputScope{0x1713dd5a, 0x68e7, 0x4a5b, {0x9a,0xf6,0x59,0x2a,0x59,0x5c,0x77,0x8d}};
+constexpr DWORD kUnsupported = TF_TMF_SECUREMODE | TF_TMF_UIELEMENTENABLEDONLY |
+                               TF_TMF_IMMERSIVEMODE | TF_TMF_CONSOLE;
+
+bool compartment(ITfContext* context, REFGUID key) {
+    auto manager = query<ITfCompartmentMgr>(context);
+    ComPtr<ITfCompartment> value;
+    if (!manager || FAILED(manager->GetCompartment(key, &value)) || !value) return false;
+    VARIANT data{};
+    bool enabled = SUCCEEDED(value->GetValue(&data)) && data.vt == VT_I4 && data.lVal;
+    VariantClear(&data);
+    return enabled;
+}
+
+bool passwordWindow(HWND window) {
+    wchar_t name[64]{};
+    if (!window || !GetClassNameW(window, name, int(std::size(name)))) return true;
+    if (!_wcsicmp(name, L"Edit") || !_wcsnicmp(name, L"RichEdit", 8))
+        return (GetWindowLongPtrW(window, GWL_STYLE) & ES_PASSWORD) ||
+               SendMessageW(window, EM_GETPASSWORDCHAR, 0, 0);
+    return false;
+}
+
+bool available(ITfContext* context) {
+    TF_STATUS flags{};
+    return context && !GetPropW(GetFocus(), L"Youxiawen.PreviewEditor") && !passwordWindow(GetFocus()) &&
+           SUCCEEDED(context->GetStatus(&flags)) &&
+           !(flags.dwDynamicFlags & (TF_SD_READONLY | TF_SD_LOADING)) &&
+           !compartment(context, GUID_COMPARTMENT_KEYBOARD_DISABLED) &&
+           !compartment(context, GUID_COMPARTMENT_EMPTYCONTEXT);
+}
+
+// Inspect the host's input scope before contacting the broker or reading text.
+// A desktop control can legitimately have no input-scope property.
+bool normalScope(ITfContext* context, TfEditCookie cookie, ITfRange* selection) {
+    ComPtr<ITfReadOnlyProperty> property;
+    auto hr = context->GetAppProperty(kInputScope, &property);
+    if (hr == S_FALSE || hr == E_NOTIMPL || (SUCCEEDED(hr) && !property)) return true;
+    if (FAILED(hr)) return false;
+    VARIANT value{};
+    hr = property->GetValue(cookie, selection, &value);
+    bool safe = SUCCEEDED(hr) && value.vt == VT_EMPTY;
+    if (SUCCEEDED(hr) && value.vt == VT_UNKNOWN && value.punkVal) {
+        auto scope = query<ITfInputScope>(value.punkVal);
+        InputScope* values = nullptr;
+        UINT count = 0;
+        if (scope && SUCCEEDED(scope->GetInputScopes(&values, &count)) && (!count || values)) {
+            safe = true;
+            for (UINT i = 0; i < count; ++i) {
+                switch (values[i]) {
+                case IS_PASSWORD: case IS_PRIVATE: case IS_LOGINNAME: case IS_NUMERIC_PASSWORD:
+                case IS_NUMERIC_PIN: case IS_ALPHANUMERIC_PIN: case IS_ALPHANUMERIC_PIN_SET:
+                    safe = false;
+                    break;
+                default: break;
+                }
+            }
+        }
+        CoTaskMemFree(values);
+    }
+    VariantClear(&value);
+    return safe;
+}
+
+ComPtr<ITfRange> selection(ITfContext* context, TfEditCookie cookie) {
+    TF_SELECTION selected{};
+    ULONG count = 0;
+    ComPtr<ITfRange> range;
+    if (SUCCEEDED(context->GetSelection(cookie, TF_DEFAULT_SELECTION, 1, &selected, &count)) && count)
+        range.Attach(selected.range);
+    return range;
+}
+
+std::wstring nearby(ITfRange* selection, TfEditCookie cookie, bool before) {
+    ComPtr<ITfRange> part;
+    if (FAILED(selection->Clone(&part)) ||
+        FAILED(part->Collapse(cookie, before ? TF_ANCHOR_START : TF_ANCHOR_END))) return {};
+    LONG shifted = 0;
+    HRESULT hr = before ? part->ShiftStart(cookie, -600, &shifted, nullptr)
+                        : part->ShiftEnd(cookie, 300, &shifted, nullptr);
+    wchar_t buffer[600];
+    ULONG length = 0;
+    if (FAILED(hr) || !shifted ||
+        FAILED(part->GetText(cookie, 0, buffer, before ? 600 : 300, &length))) return {};
+    return {buffer, length};
+}
+
+bool insert(ITfContext* context, TfEditCookie cookie, const std::wstring& text) {
+    auto target = query<ITfInsertAtSelection>(context);
+    ComPtr<ITfRange> range;
+    if (!target || FAILED(target->InsertTextAtSelection(cookie, TF_IAS_NO_DEFAULT_COMPOSITION,
+            text.c_str(), LONG(text.size()), &range))) return false;
+    if (range && SUCCEEDED(range->Collapse(cookie, TF_ANCHOR_END))) {
+        TF_SELECTION caret{range.Get(), {TF_AE_NONE, FALSE}};
+        context->SetSelection(cookie, 1, &caret);
+    }
+    return true;
+}
+
+RECT caretAt(ITfContext* context, ITfRange* range, TfEditCookie cookie, HWND focus,
+             bool* provisional = nullptr) {
+    ComPtr<ITfContextView> view;
+    RECT rect{};
+    BOOL clipped = FALSE;
+    if (range && SUCCEEDED(context->GetActiveView(&view)) && view &&
+        SUCCEEDED(view->GetTextExt(cookie, range, &rect, &clipped)) &&
+        !clipped && rect.bottom > rect.top && rect.bottom - rect.top <= 512)
+        return rect;
+    if (provisional) *provisional = true;
+    GUITHREADINFO info{};
+    info.cbSize = sizeof(info);
+    if (GetGUIThreadInfo(GetCurrentThreadId(), &info) && info.hwndCaret &&
+        info.rcCaret.bottom > info.rcCaret.top) {
+        rect = info.rcCaret;
+        MapWindowPoints(info.hwndCaret, nullptr, reinterpret_cast<POINT*>(&rect), 2);
+        return rect;
+    }
+    // Some clients provide no layout while the first edit lock is held.
+    RECT bounds{};
+    GetWindowRect(focus, &bounds);
+    return {bounds.left + 4, bounds.top + 2, bounds.left + 5, bounds.top + 24};
+}
+
+class Service final : public ITfTextInputProcessorEx, public ITfKeyEventSink,
+                      public ITfThreadMgrEventSink, public ITfThreadFocusSink,
+                      public ITfTextEditSink, public ITfCompositionSink, private ModuleLock {
+public:
+    Service() : input_(moduleFolder(module)) {
+        panel_.choose = [this](Key key) {
+            if (!enabled_ || !context_ || !input_.state().composing() || GetFocus() != focus_) return;
+            BOOL eaten = FALSE;
+            processKey(context_.Get(), key, &eaten);
+        };
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** result) override {
+        if (!result) return E_POINTER;
+        *result = nullptr;
+        if (id == IID_IUnknown || id == __uuidof(ITfTextInputProcessor) || id == kProcessorEx)
+            *result = static_cast<ITfTextInputProcessorEx*>(this);
+        else if (id == __uuidof(ITfKeyEventSink)) *result = static_cast<ITfKeyEventSink*>(this);
+        else if (id == __uuidof(ITfThreadMgrEventSink)) *result = static_cast<ITfThreadMgrEventSink*>(this);
+        else if (id == __uuidof(ITfThreadFocusSink)) *result = static_cast<ITfThreadFocusSink*>(this);
+        else if (id == __uuidof(ITfTextEditSink)) *result = static_cast<ITfTextEditSink*>(this);
+        else if (id == __uuidof(ITfCompositionSink)) *result = static_cast<ITfCompositionSink*>(this);
+        else return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        auto count = --refs_;
+        if (!count) delete this;
+        return count;
+    }
+
+    HRESULT STDMETHODCALLTYPE Activate(ITfThreadMgr* manager, TfClientId id) override {
+        return ActivateEx(manager, id, 0);
+    }
+    HRESULT STDMETHODCALLTYPE ActivateEx(ITfThreadMgr* manager, TfClientId id, DWORD flags) override {
+        if (!manager || manager_) return E_INVALIDARG;
+        manager_ = manager;
+        client_ = id;
+        auto extended = query<ITfThreadMgrEx>(manager);
+        DWORD active = 0;
+        if (extended) extended->GetActiveFlags(&active);
+        if (((active | flags) & kUnsupported) || !standardProcess()) return S_OK;
+        auto keys = query<ITfKeystrokeMgr>(manager);
+        auto source = query<ITfSource>(manager);
+        HRESULT hr = !keys || !source ? E_NOINTERFACE : source->AdviseSink(__uuidof(ITfThreadMgrEventSink),
+                static_cast<ITfThreadMgrEventSink*>(this), &documentCookie_);
+        if (SUCCEEDED(hr)) hr = source->AdviseSink(__uuidof(ITfThreadFocusSink),
+                static_cast<ITfThreadFocusSink*>(this), &focusCookie_);
+        if (SUCCEEDED(hr)) hr = keys->AdviseKeyEventSink(client_, this, TRUE);
+        if (FAILED(hr)) {
+            Deactivate();
+            return hr;
+        }
+        enabled_ = true;
+        timer_ = CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+        if (timer_ && !SetWindowSubclass(timer_, timerProc, 1, reinterpret_cast<DWORD_PTR>(this))) {
+            DestroyWindow(timer_);
+            timer_ = nullptr;
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Deactivate() override {
+        bool active = std::exchange(enabled_, false);
+        detach();
+        if (timer_) {
+            RemoveWindowSubclass(timer_, timerProc, 1);
+            DestroyWindow(timer_);
+            timer_ = nullptr;
+        }
+        if (active) {
+            auto keys = query<ITfKeystrokeMgr>(manager_.Get());
+            if (keys) keys->UnadviseKeyEventSink(client_);
+        }
+        auto source = query<ITfSource>(manager_.Get());
+        if (source && documentCookie_ != TF_INVALID_COOKIE) source->UnadviseSink(documentCookie_);
+        if (source && focusCookie_ != TF_INVALID_COOKIE) source->UnadviseSink(focusCookie_);
+        documentCookie_ = focusCookie_ = TF_INVALID_COOKIE;
+        manager_.Reset();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnSetFocus(BOOL foreground) override {
+        if (!foreground) detach();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnSetThreadFocus() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnKillThreadFocus() override { detach(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnInitDocumentMgr(ITfDocumentMgr*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnUninitDocumentMgr(ITfDocumentMgr*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnSetFocus(ITfDocumentMgr*, ITfDocumentMgr*) override { detach(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPushContext(ITfContext*) override { detach(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPopContext(ITfContext*) override { detach(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnCompositionTerminated(TfEditCookie cookie, ITfComposition* object) override {
+        if (composition_.owns(object)) {
+            composition_.cancel(context_.Get(), cookie, true, true, true);
+            clear();
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnEndEdit(ITfContext* ctx, TfEditCookie cookie, ITfEditRecord* record) override {
+        if (ctx == context_.Get() && !ownEdit_ && (input_.visible() || input_.pending())) {
+            // External edits may change text in place without moving the
+            // caret. Never accept an earlier prediction into the new text.
+            BOOL changed = FALSE;
+            ComPtr<IEnumTfRanges> ranges;
+            ComPtr<ITfRange> range;
+            ULONG count = 0;
+            auto selected = selection(ctx, cookie);
+            if (!record || !available(ctx) || !selected || !normalScope(ctx, cookie, selected.Get())) {
+                clear();
+            } else if (FAILED(record->GetSelectionStatus(&changed)) || changed ||
+                FAILED(record->GetTextAndPropertyUpdates(TF_GTP_INCL_TEXT, nullptr, 0, &ranges)) ||
+                !ranges || FAILED(ranges->Next(1, &range, &count)) || count) clear(true);
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnTestKeyDown(ITfContext* ctx, WPARAM vk, LPARAM l, BOOL* eaten) override {
+        if (!eaten) return E_POINTER;
+        *eaten = FALSE;
+        if (!enabled_ || !available(ctx)) { clear(); return S_OK; }
+        if (context_ && (context_.Get() != ctx || focus_ != GetFocus())) detach();
+        auto key = Key::current(vk);
+        if (key.shiftKey()) {
+            if (!(l & (1L << 30))) shift_ = !key.shortcut;
+            *eaten = shift_;
+            return S_OK;
+        }
+        shift_ = false;
+        *eaten = input_.wants(key);
+        if (!*eaten) clear();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnKeyDown(ITfContext* ctx, WPARAM vk, LPARAM l, BOOL* eaten) override {
+        if (!eaten) return E_POINTER;
+        auto key = Key::current(vk);
+        if (key.shiftKey()) {
+            if (!(l & (1L << 30))) shift_ = enabled_ && !key.shortcut && available(ctx);
+            *eaten = shift_;
+            return S_OK;
+        }
+        shift_ = false;
+        return processKey(ctx, key, eaten);
+    }
+    HRESULT STDMETHODCALLTYPE OnTestKeyUp(ITfContext* ctx, WPARAM vk, LPARAM, BOOL* eaten) override {
+        if (!eaten) return E_POINTER;
+        auto key = Key::current(vk);
+        *eaten = enabled_ && shift_ && key.shiftKey() && !key.shortcut && available(ctx);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnKeyUp(ITfContext* ctx, WPARAM vk, LPARAM l, BOOL* eaten) override {
+        auto hr = OnTestKeyUp(ctx, vk, l, eaten);
+        if (SUCCEEDED(hr) && *eaten) {
+            shift_ = false;
+            return processKey(ctx, {VK_SHIFT}, eaten);
+        }
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE OnPreservedKey(ITfContext*, REFGUID, BOOL* eaten) override {
+        if (!eaten) return E_POINTER;
+        *eaten = FALSE;
+        return S_OK;
+    }
+
+private:
+    class Edit;
+    HRESULT processKey(ITfContext*, Key, BOOL*);
+    void refreshLayout();
+    void clear(bool external = false) {
+        shift_ = false;
+        layoutPending_ = false;
+        if (timer_) KillTimer(timer_, 1);
+        panel_.hide();
+        input_.cancel();
+        composition_.discard(context_.Get(), client_, external);
+    }
+    void detach() {
+        clear();
+        auto source = query<ITfSource>(context_.Get());
+        if (source && editCookie_ != TF_INVALID_COOKIE) source->UnadviseSink(editCookie_);
+        editCookie_ = TF_INVALID_COOKIE;
+        context_.Reset();
+        focus_ = nullptr;
+    }
+    void attach(ITfContext* ctx) {
+        if (ctx == context_.Get() && focus_ == GetFocus()) return;
+        detach();
+        focus_ = GetFocus();
+        context_ = ctx;
+        auto source = query<ITfSource>(ctx);
+        if (source) source->AdviseSink(__uuidof(ITfTextEditSink),
+                                       static_cast<ITfTextEditSink*>(this), &editCookie_);
+    }
+    bool edit(ITfContext* ctx, TfEditCookie cookie, Key key) {
+        auto selected = selection(ctx, cookie);
+        if (!selected || !normalScope(ctx, cookie, selected.Get()) || !available(ctx) ||
+            ctx != context_.Get() || focus_ != GetFocus()) {
+            if (ctx == context_.Get()) composition_.cancel(ctx, cookie);
+            clear();
+            return false;
+        }
+        if (key.shiftKey()) {
+            composition_.cancel(ctx, cookie);
+            clear();
+            input_.toggleEnglish();
+            auto current = selection(ctx, cookie);
+            panel_.mode(focus_, caretAt(ctx, current.Get(), cookie, focus_), input_.english());
+            return true;
+        }
+        if (!input_.press(key)) {
+            composition_.cancel(ctx, cookie);
+            clear();
+            return false;
+        }
+        auto text = input_.commit();
+        bool predict = input_.wantsContext() && editCookie_ != TF_INVALID_COOKIE && timer_;
+        auto target = composition_.active() ? composition_.range() : selected;
+        if (!target) { clear(); return false; }
+        std::wstring prefix, suffix;
+        if (predict) {
+            // Use the outside edges of the marked range. Raw pinyin is never
+            // mistaken for committed context, even with the caret in its middle.
+            prefix = nearby(target.Get(), cookie, true);
+            suffix = nearby(target.Get(), cookie, false);
+            midLine_ = !suffix.empty() && suffix.front() != L'\r' && suffix.front() != L'\n';
+        }
+        if (!text.empty()) {
+            bool ok = composition_.active() ? composition_.commit(ctx, cookie, text) : insert(ctx, cookie, text);
+            if (!ok) { composition_.cancel(ctx, cookie); clear(); return false; }
+            if (!enabled_ || context_.Get() != ctx || focus_ != GetFocus()) { clear(); return true; }
+            selected = selection(ctx, cookie);
+        }
+        const auto& state = input_.state();
+        if (*state.preedit) {
+            if (composition_.start(ctx, cookie, selected.Get(), this) &&
+                !composition_.update(ctx, cookie, state.preedit, state.cursor))
+                composition_.cancel(ctx, cookie);
+        } else if (composition_.active()) {
+            composition_.cancel(ctx, cookie);
+        }
+        if (!enabled_ || ctx != context_.Get() || focus_ != GetFocus()) { clear(); return true; }
+        if (predict) input_.suggest(prefix + text, suffix, timer_);
+        if (!state.composing() && composition_.active()) composition_.cancel(ctx, cookie);
+        layoutPending_ = false;
+        if (input_.visible() || input_.pending()) locate(ctx, cookie, &layoutPending_);
+        display();
+        return true;
+    }
+    void locate(ITfContext* ctx, TfEditCookie cookie, bool* provisional) {
+        auto span = composition_.range();
+        if (span) {
+            ComPtr<ITfRange> end;
+            span->Clone(&end);
+            span->Collapse(cookie, TF_ANCHOR_START);
+            if (end) end->Collapse(cookie, TF_ANCHOR_END);
+            caret_ = caretAt(ctx, span.Get(), cookie, focus_, provisional);
+            end_ = caretAt(ctx, end.Get(), cookie, focus_, provisional);
+        } else {
+            auto selected = selection(ctx, cookie);
+            end_ = caret_ = caretAt(ctx, selected.Get(), cookie, focus_, provisional);
+        }
+    }
+    void display() {
+        panel_.update(focus_, caret_, input_.state(), end_, !composition_.active(), midLine_);
+        if (timer_) {
+            if (input_.pending() || input_.visible())
+                SetTimer(timer_, 1, layoutPending_ ? 10 : input_.pending() ? input_.pollDelay() : 100, nullptr);
+            else KillTimer(timer_, 1);
+        }
+    }
+    static LRESULT CALLBACK timerProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
+        auto self = reinterpret_cast<Service*>(data);
+        if ((msg != WM_TIMER || w != 1) && !self->input_.notification(msg, w))
+            return DefSubclassProc(hwnd, msg, w, l);
+        if (self->ownEdit_) return 0;
+        if (!self->enabled_ || self->focus_ != GetFocus() || !available(self->context_.Get()) ||
+            GetForegroundWindow() != GetAncestor(self->focus_, GA_ROOT)) {
+            self->clear();
+            return 0;
+        }
+        try {
+            auto retry = std::exchange(self->layoutPending_, false);
+            if (retry) self->refreshLayout();
+            if (self->input_.poll() || retry) {
+                if (self->composition_.active() && !self->input_.state().composing()) self->clear();
+                else self->display();
+            }
+            if (!self->input_.pending() && !self->input_.visible()) KillTimer(hwnd, 1);
+        } catch (...) { self->clear(); }
+        return 0;
+    }
+
+    std::atomic<ULONG> refs_{1};
+    ComPtr<ITfThreadMgr> manager_;
+    ComPtr<ITfContext> context_;
+    TfClientId client_ = 0;
+    DWORD documentCookie_ = TF_INVALID_COOKIE, focusCookie_ = TF_INVALID_COOKIE, editCookie_ = TF_INVALID_COOKIE;
+    bool enabled_ = false, shift_ = false, ownEdit_ = false, midLine_ = false, layoutPending_ = false;
+    HWND timer_ = nullptr, focus_ = nullptr;
+    RECT caret_{}, end_{};
+    Composition composition_;
+    Input input_;
+    Panel panel_;
+};
+
+class Service::Edit final : public ITfEditSession, private ModuleLock {
+public:
+    Edit(Service* owner, ITfContext* ctx, Key key) : owner_(owner), ctx_(ctx), key_(key) {}
+    Edit(Service* owner, ITfContext* ctx) : owner_(owner), ctx_(ctx), key_{}, layoutOnly_(true) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** result) override {
+        if (!result) return E_POINTER;
+        *result = nullptr;
+        if (id != IID_IUnknown && id != __uuidof(ITfEditSession)) return E_NOINTERFACE;
+        *result = static_cast<ITfEditSession*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        auto count = --refs_;
+        if (!count) delete this;
+        return count;
+    }
+    HRESULT STDMETHODCALLTYPE DoEditSession(TfEditCookie cookie) override {
+        try {
+            if (layoutOnly_) {
+                if (ctx_ == owner_->context_ && owner_->focus_ == GetFocus()) {
+                    auto caret = selection(ctx_.Get(), cookie);
+                    if (caret && canInspectComposition(ctx_.Get(), cookie, caret.Get()))
+                        owner_->locate(ctx_.Get(), cookie, nullptr);
+                }
+            } else handled = owner_->edit(ctx_.Get(), cookie, key_);
+            return S_OK;
+        } catch (...) { owner_->clear(); return E_FAIL; }
+    }
+    bool handled = false;
+private:
+    std::atomic<ULONG> refs_{1};
+    ComPtr<Service> owner_;
+    ComPtr<ITfContext> ctx_;
+    Key key_;
+    bool layoutOnly_ = false;
+};
+
+void Service::refreshLayout() {
+    // Editors can return TS_E_NOLAYOUT until the write lock is released.
+    // Retry once on the next message-loop tick without rewriting any text.
+    auto ctx = context_;
+    if (!ctx) return;
+    auto session = new (std::nothrow) Edit(this, ctx.Get());
+    if (!session) return;
+    HRESULT result = E_FAIL;
+    ownEdit_ = true;
+    ctx->RequestEditSession(client_, session, TF_ES_SYNC | TF_ES_READ, &result);
+    ownEdit_ = false;
+    session->Release();
+}
+
+HRESULT Service::processKey(ITfContext* ctx, Key key, BOOL* eaten) {
+    if (!eaten) return E_POINTER;
+    *eaten = FALSE;
+    if (!enabled_ || ownEdit_ || !available(ctx) || (!key.shiftKey() && !input_.wants(key))) {
+        clear();
+        return S_OK;
+    }
+    attach(ctx);
+    auto session = new (std::nothrow) Edit(this, ctx, key);
+    if (!session) return E_OUTOFMEMORY;
+    HRESULT status = E_FAIL;
+    ownEdit_ = true;
+    auto hr = ctx->RequestEditSession(client_, session, TF_ES_SYNC | TF_ES_READWRITE, &status);
+    ownEdit_ = false;
+    if (FAILED(hr) || FAILED(status)) clear();
+    else *eaten = session->handled;
+    session->Release();
+    return S_OK;
+}
+}  // namespace
+
+bool canInspectComposition(ITfContext* ctx, TfEditCookie cookie, ITfRange* span) {
+    // A previously valid range can have become private by the time an
+    // external edit or an asynchronous termination callback is delivered.
+    return available(ctx) && normalScope(ctx, cookie, span);
+}
+
+HRESULT createProcessor(REFIID iid, void** result) try {
+    auto service = new Service;
+    auto hr = service->QueryInterface(iid, result);
+    service->Release();
+    return hr;
+} catch (...) {
+    return E_FAIL;
+}
+}  // namespace yxw

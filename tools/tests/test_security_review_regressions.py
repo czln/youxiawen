@@ -423,7 +423,8 @@ class TestSecurityReviewRegressions(unittest.TestCase):
             # scrub_history_file rewrites atomically with 0600 permissions and drops sensitive line.
             kept, dropped = scrub_history_file(hist)
             self.assertEqual((kept, dropped), (2, 1))
-            self.assertEqual(stat.S_IMODE(os.stat(hist).st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(os.stat(hist).st_mode), 0o600)
             after_lines = [json.loads(ln)["text"] for ln in hist.read_text(encoding="utf-8").splitlines() if ln.strip()]
             self.assertEqual(after_lines, ["正常历史记录内容", "新增第三条安全记录"])
 
@@ -711,13 +712,13 @@ class TestSecurityReviewRegressions(unittest.TestCase):
             p = Path(td) / "scrub.jsonl"
             st = DaemonState(model_path=Path(td) / "m.gguf", corpus_path=None, history_path=p)
             self.assertTrue(st.record({"app": "codex", "session": "s", "text": "第一条普通记录"})["recorded"])
-            real_replace = aid.os.replace
+            real_replace = aid._replace_history
 
             def interleave(src, dst):
                 self.assertTrue(st.record({"app": "codex", "session": "s", "text": "第二条普通记录"})["recorded"])
                 return real_replace(src, dst)
 
-            with mock.patch.object(aid.os, "replace", side_effect=interleave):
+            with mock.patch.object(aid, "_replace_history", side_effect=interleave):
                 scrub_history_file(p)
 
             reloaded = DaemonState(model_path=Path(td) / "m.gguf", corpus_path=None, history_path=p)
@@ -787,7 +788,7 @@ class TestSecurityReviewRegressions(unittest.TestCase):
 
     def test_history_metadata_failures_never_truncate_existing_rows(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            for operation in ("fchmod", "fstat"):
+            for owner, operation in ((aid, "_private_file"), (os, "fstat")):
                 with self.subTest(operation=operation):
                     path = Path(td) / f"{operation}.jsonl"
                     st = DaemonState(model_path=Path(td) / "m.gguf", corpus_path=None, history_path=path)
@@ -796,7 +797,7 @@ class TestSecurityReviewRegressions(unittest.TestCase):
                     original = path.read_bytes()
                     ino = path.stat().st_ino
                     fstat = os.fstat
-                    real_op = getattr(os, operation)
+                    real_op = getattr(owner, operation)
 
                     def fail_history_fd(fd, *args):
                         # The sibling lockfile must still work.
@@ -804,7 +805,7 @@ class TestSecurityReviewRegressions(unittest.TestCase):
                             raise OSError(5, "simulated history metadata failure")
                         return real_op(fd, *args)
 
-                    with mock.patch.object(os, operation, side_effect=fail_history_fd), \
+                    with mock.patch.object(owner, operation, side_effect=fail_history_fd), \
                             mock.patch.object(os, "ftruncate", wraps=os.ftruncate) as rollback:
                         with self.assertRaisesRegex(OSError, "metadata failure"):
                             st.record({"text": "待重试记录"})

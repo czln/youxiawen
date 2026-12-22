@@ -24,8 +24,8 @@ def copy(src, dest):
     dest.chmod(0o755 if dest.name in {"python3.12", "llama-server", "YouxiawenSetup"} else 0o644)
 
 
-def profile(ice, destination):
-    names = ["default.yaml", "squirrel.yaml"]
+def public_profile(ice, destination, frontend_files=()):
+    names = ["default.yaml", *frontend_files]
     names += [f"{s}.{suffix}" for s in SCHEMAS
               for suffix in ("schema.yaml", "table.bin", "reverse.bin", "prism.bin")]
     for name in names:
@@ -37,6 +37,10 @@ def profile(ice, destination):
             raise ValueError(f"Incomplete public dictionary: {pattern}")
         for src in files:
             copy(src, destination / src.relative_to(ice))
+
+
+def profile(ice, destination):
+    public_profile(ice, destination, ("squirrel.yaml",))
     # Only the later, explicit dictionary updater needs the web-slang import.
     template = (ice / "rime_ice.dict.yaml").read_text()
     tables, tail = template.split("\n...", 1)
@@ -45,8 +49,8 @@ def profile(ice, destination):
 
 
 def models():
-    config = {m["name"]: m for m in json.loads((ROOT / "eval/config.json").read_text())["models"]}
-    lock = {m["name"]: m for m in json.loads((ROOT / "eval/models.lock.json").read_text())}
+    config = {m["name"]: m for m in json.loads((ROOT / "eval/config.json").read_text(encoding="utf-8"))["models"]}
+    lock = {m["name"]: m for m in json.loads((ROOT / "eval/models.lock.json").read_text(encoding="utf-8"))}
     for name in ("Qwen3-0.6B-Base", "Qwen3-1.7B-Base"):
         entry, cfg = lock[name], config[name]
         if any(entry[k] != cfg[k] for k in ("sha256", "file")) or Path(entry["file"]).name != entry["file"]:

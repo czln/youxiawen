@@ -144,7 +144,7 @@ def read_opencode(home: Path, notes: dict) -> list[dict]:
         notes["opencode"] = "opencode.db not found"
         return []
     out = []
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
     try:
         rows = con.execute(
             "select session_id, time_created, data from session_message where type='user'").fetchall()
