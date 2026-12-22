@@ -175,8 +175,9 @@ def main():
     parser.add_argument("--stress", action="store_true", help="分别在两种位数下循环离线组字、翻页和取消")
     parser.add_argument("--cuda", action="store_true", help="验收带 CUDA 的包，推理测试需可用的 NVIDIA 显卡")
     parser.add_argument("--inference", nargs="+", choices=["light", "standard"], default=[])
+    parser.add_argument("--scratch-dir", type=Path, default=OUT, help="验收临时目录的父目录（默认 build/windows）")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(dir=OUT, prefix="验收 空间-") as test:
+    with tempfile.TemporaryDirectory(dir=args.scratch_dir, prefix="验收 空间-") as test:
         work = Path(test)
         env = dict(os.environ, LOCALAPPDATA=str(work / "测试账户"), PYTHONPATH="", PYTHONHOME="")
         Path(env["LOCALAPPDATA"]).mkdir()
