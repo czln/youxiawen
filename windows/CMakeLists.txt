@@ -64,3 +64,28 @@ if(MSVC)
     target_link_options(Youxiawen PRIVATE /MANIFEST:NO)
 endif()
 brand(Youxiawen Application VFT_APP "Youxiawen Preview and Settings")
+
+# librime uses narrow paths in some dependencies. Keep their code page UTF-8
+# for the engine and its smoke test even on non-Chinese Windows systems.
+# This changes only these processes, never the system locale or TSF hosts.
+set(rime_manifest "${CMAKE_CURRENT_BINARY_DIR}/rime-utf8.manifest")
+set(rime_manifest_rc "${CMAKE_CURRENT_BINARY_DIR}/rime-utf8.rc")
+file(WRITE "${rime_manifest}" [=[
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="Youxiawen.RimeProcess" version="1.0.0.0" type="win32" processorArchitecture="*"/>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+    </windowsSettings>
+  </application>
+</assembly>
+]=])
+file(WRITE "${rime_manifest_rc}" "1 24 \"${rime_manifest}\"\n")
+set_source_files_properties("${rime_manifest_rc}" PROPERTIES OBJECT_DEPENDS "${rime_manifest}")
+foreach(target rime_smoke YouxiawenEngine)
+    target_sources(${target} PRIVATE "${rime_manifest_rc}")
+    if(MSVC)
+        target_link_options(${target} PRIVATE /MANIFEST:NO)
+    endif()
+endforeach()
