@@ -2,42 +2,28 @@ name: Build and publish v0.10.1
 on:
   push:
     branches: [main, feature/unified-installers-v0.10.1]
-    paths: ['.github/workflows/release-v0.10.1.yml']
+    paths: ['.github/workflows/release-v0.10.1.yml', 'windows/tests/ci_verify.py']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: youxiawen-release-v0.10.1
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.ref == 'refs/heads/feature/unified-installers-v0.10.1' }}
 jobs:
   prepare:
-    # The first feature-branch run imports the reviewed source patch as a
-    # normal, atomic Git commit. It cannot change main or publish anything.
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     outputs:
       sha: ${{ steps.source.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
-      - name: Materialize source on the feature branch
+        with:
+          persist-credentials: false
+      - name: Pin the exact committed source
         id: source
         shell: bash
         run: |
           set -euo pipefail
-          patch=.github/v0.10.1-source.patch
-          if test -f "$patch"; then
-            test "$GITHUB_REF_NAME" = feature/unified-installers-v0.10.1
-            echo "c4492f4402e2f6e6c6ac04c23c7b7ed055eefd5ab169d8280c4f06af069a39e7  $patch" | sha256sum -c -
-            git apply --check "$patch"
-            git apply --index "$patch"
-            git rm "$patch"
-            git diff --cached --check
-            git config user.name 'github-actions[bot]'
-            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git commit -m "Unify platform installers and isolate local inference"
-            git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"
-          fi
+          test ! -e .github/v0.10.1-source.patch
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
   windows:
     needs: prepare
