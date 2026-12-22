@@ -8,8 +8,8 @@
 
 | 平台 | 进度 |
 | --- | --- |
-| macOS | 支持 Apple Silicon，构建目标为 macOS 14 及以上。源码标签为 `macos-v0.9.2` |
-| Windows | [0.2.1 x64 桌面开发预览](docs/windows.md)，可免注册试打，含 64 位和 32 位 TSF 客户端。尚未签名 |
+| macOS | 0.10.0，支持 Apple Silicon，构建目标为 macOS 14 及以上。源码标签为 `v0.10.0` |
+| Windows | [0.10.0 x64 桌面开发预览](docs/windows.md)，可免注册试打，含 64 位和 32 位 TSF 客户端。尚未签名 |
 
 ## Windows 试打与构建
 
