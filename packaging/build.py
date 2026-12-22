@@ -91,12 +91,13 @@ def check_payload(app, scratch):
     # The input source and the per-mode menu and palette have separate icon keys.
     source_id = info["TISInputSourceID"] + ".Hans"
     mode = info["ComponentInputModeDict"]["tsInputModeListKey"][source_id]
-    for owner, key in ((info, "tsInputMethodIconFileKey"),
-                       (mode, "tsInputModeMenuIconFileKey"),
-                       (mode, "tsInputModePaletteIconFileKey")):
-        if owner.get(key) != "YouxiawenMenu.pdf":
+    menu, palette = "YouxiawenMenu.pdf", "YouxiawenPalette.pdf"
+    for owner, key, expected in ((info, "tsInputMethodIconFileKey", menu),
+                                 (mode, "tsInputModeMenuIconFileKey", menu),
+                                 (mode, "tsInputModePaletteIconFileKey", palette)):
+        if owner.get(key) != expected:
             raise ValueError(f"Unexpected input source icon in {key}")
-    for icon in (ICON, "YouxiawenMenu.pdf"):
+    for icon in (ICON, menu, palette):
         if sha(contents / "Resources" / icon) != sha(ROOT / "ime/Brand" / icon):
             raise ValueError(f"Unexpected input method icon: {icon}")
     forbidden = {"data", "corpus", "__pycache__", "site-packages", "Models", "user.yaml",

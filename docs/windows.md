@@ -76,7 +76,7 @@ CUDA 版将普通续写、前文重排、句中重排的上下文分别保留。
 需要 x64 Windows、64 位 Python 3.12 或更高版本、CMake 3.20 或更高版本、Ninja、Windows PowerShell、系统 tar.exe 和 curl.exe。确保构建命令在 PATH 中可用。首次构建从官方归档下载锁定的 LLVM-MinGW、librime、雾凇拼音、OpenCC、嵌入式 CPython 和 llama.cpp 等依赖，保存至 `build/deps`。不安装编译器或修改全局 PATH。
 
 ```powershell
-git clone -b feature/windows https://github.com/czln/youxiawen.git
+git clone https://github.com/czln/youxiawen.git
 cd youxiawen
 python -X utf8 -B windows/build.py
 # 另行生成含 NVIDIA 加速和 CPU 回退的版本

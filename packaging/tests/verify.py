@@ -73,9 +73,9 @@ def verify_brand(app, name, executable, suffix=""):
         assert modes["tsVisibleInputModeOrderedArrayKey"] == [source]
         mode = modes["tsInputModeListKey"][source]
         assert mode["TISInputSourceID"] == source
-        icons.append("YouxiawenMenu.pdf")
-        assert info["tsInputMethodIconFileKey"] == mode["tsInputModeMenuIconFileKey"] == \
-            mode["tsInputModePaletteIconFileKey"] == icons[1]
+        icons.extend(["YouxiawenMenu.pdf", "YouxiawenPalette.pdf"])
+        assert info["tsInputMethodIconFileKey"] == mode["tsInputModeMenuIconFileKey"] == icons[1]
+        assert mode["tsInputModePaletteIconFileKey"] == icons[2]
         for lang in ("zh-Hans", "en"):
             strings = res / f"{lang}.lproj/InfoPlist.strings"
             labels = plistlib.loads(run("plutil", "-convert", "xml1", "-o", "-", strings).encode())

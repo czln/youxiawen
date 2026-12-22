@@ -18,7 +18,7 @@ include_directories(src)
 add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/Application.ico" "${CMAKE_BINARY_DIR}/Input.ico"
     COMMAND powershell.exe -NoProfile -NonInteractive -File "${CMAKE_CURRENT_SOURCE_DIR}/icons.ps1"
             -Destination "${CMAKE_BINARY_DIR}"
-    DEPENDS icons.ps1 ../ime/Brand/Youxiawen.png ../ime/Brand/YouxiawenMenu.svg VERBATIM)
+    DEPENDS icons.ps1 ../ime/Brand/Youxiawen.png src/YouxiawenInput.svg VERBATIM)
 add_custom_target(icons DEPENDS "${CMAKE_BINARY_DIR}/Application.ico" "${CMAKE_BINARY_DIR}/Input.ico")
 function(brand target ICON FILETYPE DESCRIPTION)
     set(resource "${CMAKE_BINARY_DIR}/${target}.rc")

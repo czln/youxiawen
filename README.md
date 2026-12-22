@@ -8,12 +8,12 @@
 
 | 平台 | 进度 |
 | --- | --- |
-| macOS | 支持 Apple Silicon，构建目标为 macOS 14 及以上。源码标签为 `macos-v0.9` |
-| Windows | [x64 桌面开发预览](docs/windows.md)，可免注册试打，含 64 位和 32 位 TSF 客户端。尚未签名 |
+| macOS | 支持 Apple Silicon，构建目标为 macOS 14 及以上。源码标签为 `macos-v0.9.2` |
+| Windows | [0.2.1 x64 桌面开发预览](docs/windows.md)，可免注册试打，含 64 位和 32 位 TSF 客户端。尚未签名 |
 
 ## Windows 试打与构建
 
-在 x64 Windows 上准备 Python 3.12 或更高版本、CMake 和 Ninja。在 `feature/windows` 分支的项目根目录运行以下命令。
+在 x64 Windows 上准备 Python 3.12 或更高版本、CMake 和 Ninja。在项目根目录运行以下命令。
 
 ```powershell
 python -X utf8 -B windows/build.py
@@ -54,7 +54,7 @@ zsh ime/tests/run_tests.zsh
 zsh packaging/tests/run.zsh
 ```
 
-源码包括 [macOS 输入法](ime/)、[本地 AI 服务](tools/ai_daemon.py)、[安装器](packaging/) 和[功能规格](openspec/specs/)。功能分支使用 `feature/`，修复分支使用 `bugfix/`。
+源码包括 [macOS 输入法](ime/)、[Windows 输入法](windows/)、[本地 AI 服务](tools/ai_daemon.py)、[macOS 安装器](packaging/) 和[功能规格](openspec/specs/)。功能分支使用 `feature/`，修复分支使用 `bugfix/`。
 
 开发脚本 `tools/ime_ctl.sh` 会改写与独立版共用的后台启动配置。已安装独立版的用户请在菜单里管理 AI 服务。
 

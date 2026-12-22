@@ -4,7 +4,11 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $brand = Join-Path $PSScriptRoot '..\ime\Brand'
 $source = [Drawing.Image]::FromFile((Join-Path $brand 'Youxiawen.png'))
-[xml]$menu = Get-Content -LiteralPath (Join-Path $brand 'YouxiawenMenu.svg') -Raw -Encoding UTF8
+# The TSF icon uses a square line drawing, independent of the macOS menu keycap.
+[xml]$menu = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'src\YouxiawenInput.svg') -Raw -Encoding UTF8
+if ($menu.svg.viewBox -ne '0 0 16 16' -or !$menu.svg.g.polyline -or [double]$menu.svg.g.'stroke-width' -le 0) {
+    throw 'Expected a 16x16 stroke-based TSF icon.'
+}
 function Write-BrandIcon([string]$Name, [bool]$Mono) {
     $sizes = @(16,20,24,32,40,48,64,96,128,256)
     $images = foreach ($size in $sizes) {

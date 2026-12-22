@@ -51,7 +51,7 @@ case "$flavor" in
       mkdir -p "$target/Contents/Resources/$lang.lproj"
       cp InfoPlist.strings "$target/Contents/Resources/$lang.lproj/"
     done
-    cp Brand/YouxiawenMenu.pdf "$target/Contents/Resources/"
+    cp Brand/YouxiawenMenu.pdf Brand/YouxiawenPalette.pdf "$target/Contents/Resources/"
     ;;
   --preview)
     binary=YouxiawenTrial
