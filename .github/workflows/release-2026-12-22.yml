@@ -28,6 +28,12 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cmake --version
           ninja --version
+          # The disposable build output is shared with the same runner identity
+          # after privilege reduction, not with other users or system directories.
+          $testOutput = Join-Path $PWD "build/windows"
+          New-Item -ItemType Directory -Path $testOutput -Force | Out-Null
+          $runnerSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          icacls $testOutput /grant ("*{0}:(OI)(CI)M" -f $runnerSid)
           python -X utf8 -B windows/build.py
           python -X utf8 -B windows/tests/ci_verify.py
           python -X utf8 -B windows/build.py --cuda
