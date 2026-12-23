@@ -175,6 +175,8 @@ int wmain(int argc, wchar_t** argv) try {
         require(bool(a.state().cuda) == cuda, "Wrong inference backend");
         std::cout << "suggestion: " << utf8(a.state().ghost) << '\n';
         require(*a.state().ghost && a.wants({VK_TAB}), "No suggestion");
+        require(!a.wants({VK_TAB}, false) && !a.wants({VK_TAB, true}, false) &&
+                !a.wants({VK_ESCAPE}, false), "Hidden suggestion intercepted keys");
         std::wstring expected = a.state().ghost;
         require(a.press({VK_TAB}) && a.commit() == expected, "Tab acceptance failed");
         HWND mailbox = CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE,

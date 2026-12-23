@@ -53,12 +53,12 @@ Key Key::current(WPARAM vk) {
             (GetKeyState(VK_CAPITAL) & 1) != 0};
 }
 
-bool Input::wants(Key key) const {
+bool Input::wants(Key key, bool ghostVisible) const {
     if (english_ || key.shortcut) return false;
     if (key.candidate >= 0) return state_.hasCandidate(uint32_t(key.candidate));
-    if (key.vk == VK_TAB)
-        return *state_.ghost || (state_.composing() && !key.shift);
-    if (key.vk == VK_ESCAPE) return visible() && !key.shift;
+    const bool suggestion = ghostVisible && *state_.ghost;
+    if (key.vk == VK_TAB) return suggestion || (state_.composing() && !key.shift);
+    if (key.vk == VK_ESCAPE) return (suggestion || state_.composing()) && !key.shift;
     return symbol(key, state_.composing()) != 0;
 }
 
@@ -70,15 +70,15 @@ void Input::cancel() {
     channel_.close();
 }
 
-bool Input::press(Key key) {
-    if (!wants(key)) {
+bool Input::press(Key key, bool ghostVisible) {
+    if (!wants(key, ghostVisible)) {
         failed_ = false;
         cancel();
         return false;
     }
     commit_.clear();
     failed_ = false;
-    std::wstring prior = state_.ghost;
+    std::wstring prior = ghostVisible ? state_.ghost : L"";
     Request request;
     if (key.vk == VK_ESCAPE) {
         // Cancel composition in this field. Closing the whole client here

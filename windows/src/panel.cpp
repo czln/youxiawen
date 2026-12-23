@@ -211,14 +211,15 @@ void Panel::update(HWND owner, RECT anchor, const Reply& state, RECT end, bool f
     MONITORINFO monitor{sizeof(MONITORINFO), {}, {}, 0};
     if (!GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &monitor)) { hide(); return; }
     auto work = monitor.rcWork;
-    if (end.bottom <= end.top) end = anchor;
+    const bool haveEnd = end.bottom > end.top;
+    if (!haveEnd) end = anchor;
     auto space = std::max(work.bottom - std::max(anchor.bottom, end.bottom), anchor.top - work.top);
     auto height = px_(state.rowCount() * 30 + (fallback ? 30 : 0) + 8);
     HDC dc = GetDC(owner);
     if (!dc) { hide(); return; }
     auto next = layoutMenu(state, px_, dc, work.right-work.left-px_(8), fallback, space < height);
     std::wstring preedit = next.fallback ? state.preedit : L"";
-    ghostText_ = state.ghost;
+    ghostText_ = haveEnd ? state.ghost : L"";
     SIZE ghost{};
     if (!ghostText_.empty()) {
         DWORD light = 1, bytes = sizeof(light);

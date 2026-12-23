@@ -31,8 +31,9 @@ class Panel {
 public:
     std::function<void(Key)> choose;
     ~Panel();
-    void update(HWND owner, RECT anchor, const Reply& state, RECT end = {},
+    void update(HWND owner, RECT anchor, const Reply& state, RECT end,
                 bool fallback = false, bool midLine = false);
+    bool ghostVisible() const { return !ghostText_.empty() && ghost_ && IsWindowVisible(ghost_); }
     void mode(HWND owner, RECT caret, bool english);
     void hide();
 private:

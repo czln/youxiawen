@@ -1,6 +1,8 @@
 // Real Windows TSF manager + document + edit locks, backed only by synthetic
 // text. By default load the in-process server directly, without switching
-// input sources. The opt-in --registered test also exercises TSF key routing.
+// input sources. --registered tests TSF routing. --context-ai tests access
+// to surrounding text without a foreground window. --layout-ai additionally
+// requires a foreground test window. Both use an isolated local model.
 #include "tsf.h"
 #include "terminal_context.h"
 #include "panel.h"
@@ -29,8 +31,12 @@ public:
     std::wstring text = L"开头旧词结尾";
     TS_SELECTION_ACP range{2, 4, {TS_AE_END, FALSE}};
     InputScope scope = IS_DEFAULT;
-    bool readonly = false;
+    bool readonly = false, transitory = false;
     ULONG reads = 0;
+    RECT caret{80, 90, 81, 110}, viewport{50, 50, 800, 400};
+    HRESULT layout = S_OK;
+    bool clipped = false;
+    unsigned layoutQueries = 0;
     ComPtr<ITextStoreACPSink> sink;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
         *out = nullptr;
@@ -56,7 +62,8 @@ public:
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetStatus(TS_STATUS* status) override {
-        *status = {readonly ? DWORD(TS_SD_READONLY) : 0, TS_SS_NOHIDDENTEXT};
+        *status = {readonly ? DWORD(TS_SD_READONLY) : 0,
+                   TS_SS_NOHIDDENTEXT | (transitory ? DWORD(TS_SS_TRANSITORY) : 0)};
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE QueryInsert(LONG start, LONG end, ULONG, LONG* a, LONG* b) override {
@@ -140,11 +147,12 @@ public:
     HRESULT STDMETHODCALLTYPE GetEndACP(LONG* end) override { *end = LONG(text.size()); return S_OK; }
     HRESULT STDMETHODCALLTYPE GetActiveView(TsViewCookie* view) override { *view = 1; return S_OK; }
     HRESULT STDMETHODCALLTYPE GetACPFromPoint(TsViewCookie, const POINT*, DWORD, LONG*) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetTextExt(TsViewCookie, LONG, LONG, RECT* rect, BOOL* clipped) override {
-        *rect = {80, 90, 81, 110}; *clipped = FALSE; return S_OK;
+    HRESULT STDMETHODCALLTYPE GetTextExt(TsViewCookie, LONG, LONG, RECT* rect, BOOL* cut) override {
+        ++layoutQueries;
+        *rect = caret; *cut = clipped; return layout;
     }
     HRESULT STDMETHODCALLTYPE GetScreenExt(TsViewCookie, RECT* rect) override {
-        *rect = {50, 50, 800, 400}; return S_OK;
+        *rect = viewport; return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetWnd(TsViewCookie, HWND* win) override { *win = hwnd; return S_OK; }
     HRESULT STDMETHODCALLTYPE GetInputScopes(InputScope** values, UINT* n) override {
@@ -219,21 +227,150 @@ void pump(HWND hwnd, bool pause = true) {
     if (pause) Sleep(10);
 }
 
-// Exercise the real registered service and its message-only notification
-// window. Only look at popups owned by this synthetic editor on this thread.
-struct PopupProbe { HWND owner; bool ghost, visible; };
+// Only look at popups owned by this synthetic editor on this thread.
+struct PopupProbe { HWND owner; bool ghost; RECT bounds{}; };
 BOOL CALLBACK findPopup(HWND hwnd, LPARAM data) {
     auto& p = *reinterpret_cast<PopupProbe*>(data);
     constexpr auto flags = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     const auto style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if (GetWindow(hwnd, GW_OWNER) == p.owner && IsWindowVisible(hwnd) &&
-        (style & flags) == flags && bool(style & WS_EX_TRANSPARENT) == p.ghost) p.visible = true;
+        (style & flags) == flags && bool(style & WS_EX_TRANSPARENT) == p.ghost) GetWindowRect(hwnd, &p.bounds);
     return TRUE;
 }
-bool popupVisible(HWND editor, bool ghost) {
-    PopupProbe probe{editor, ghost, false};
+RECT popupBounds(HWND editor, bool ghost) {
+    PopupProbe probe{editor, ghost};
     EnumThreadWindows(GetCurrentThreadId(), findPopup, reinterpret_cast<LPARAM>(&probe));
-    return probe.visible;
+    return probe.bounds;
+}
+bool popupVisible(HWND editor, bool ghost) {
+    auto rect = popupBounds(editor, ghost);
+    return !IsRectEmpty(&rect);
+}
+
+// Earlier input tests deliberately select other homophones, which Rime
+// learns. Find 是 in the unranked list before typing without a message pump.
+UINT shiKey(const fs::path& home) {
+    Input probe(home);
+    for (auto c : std::string("SHI")) check(probe.press({UINT(c)}), "Find layout fixture candidate");
+    const auto& state = probe.state();
+    for (UINT i = 0; i < state.count; ++i)
+        if (std::wstring_view(state.candidates[i]) == L"是") return i ? '1' + i : VK_SPACE;
+    throw std::runtime_error("Missing layout fixture candidate");
+}
+
+// Opt-in foreground test. Real TSF edit locks, model replies and popup
+// windows, with a synthetic document whose layout can lag a commit.
+void ghostLayout(Store* store, const std::function<bool(UINT)>& key, const fs::path& home) {
+    auto window = store->hwnd;
+    auto focus = GetFocus();
+    check(focus && GetAncestor(focus, GA_ROOT) == window, "Layout test focus");
+    auto wait = [&](auto ready, ULONGLONG timeout) {
+        auto until = GetTickCount64() + timeout;
+        do {
+            pump(window);
+            check(GetForegroundWindow() == window && GetFocus() == focus, "Layout test lost focus");
+            if (ready()) return true;
+        } while (GetTickCount64() < until);
+        return false;
+    };
+    pump(window);
+    DestroyCaret(); // A rendered editor need not have a Win32 caret.
+    auto notify = [&] {
+        success(store->sink->OnLayoutChange(TS_LC_CHANGE, 1), "Notify layout change");
+    };
+    auto visible = [&] { return popupVisible(window, true); };
+    auto hidden = [&] { return !visible(); };
+    auto nearCaret = [&] {
+        auto rect = popupBounds(window, true);
+        return !IsRectEmpty(&rect) && std::abs(rect.left - store->caret.right) < 32 &&
+               std::abs(rect.top - store->caret.top) < 32;
+    };
+    auto commit = [&](HRESULT layout) {
+        std::wstring prefix = L"中华人民共和国的首都";
+        TS_TEXTCHANGE change{0, LONG(store->text.size()), LONG(prefix.size())};
+        store->text = prefix;
+        store->range.acpStart = store->range.acpEnd = change.acpNewEnd;
+        success(store->sink->OnTextChange(0, &change), "Change layout fixture");
+        success(store->sink->OnSelectionChange(), "Select layout fixture");
+        auto select = shiKey(home);
+        for (auto c : std::string("SHI")) check(key(c), "Layout test pinyin");
+        store->layout = layout;
+        store->layoutQueries = 0;
+        check(key(select) && store->text == prefix + L"是", "Layout test commit");
+    };
+    commit(S_OK);
+    check(wait(nearCaret, 20000), "No suggestion at the control caret");
+    check(key(VK_TAB) && store->text.find(L"是北京") != std::wstring::npos, "Visible Tab completion");
+    commit(TS_E_NOLAYOUT);
+    // In a registered context other TSF clients also query GetTextExt in
+    // the same message turn. Count retry rounds, not calls by all clients.
+    unsigned rounds = 0, previous = 0;
+    auto observeLayout = [&] {
+        if (std::exchange(previous, store->layoutQueries) != store->layoutQueries) ++rounds;
+        return visible();
+    };
+    if (wait([&] { return observeLayout() || rounds >= 2; }, 3000) && visible()) {
+        auto rect = popupBounds(window, true);
+        std::cerr << "Window (" << store->viewport.left << "," << store->viewport.top << "), expected ("
+                  << store->caret.left << "," << store->caret.top << "), ghost (" << rect.left << "," << rect.top
+                  << "), queries " << store->layoutQueries << '\n';
+        check(false, "Visible ghost without a caret");
+    }
+    check(rounds >= 2 && !wait(observeLayout, 400), "No retry or ghost without a caret");
+    check(rounds <= 6, "Unbounded layout polling");
+    store->layout = S_OK;
+    notify();
+    check(wait(nearCaret, 500), "Suggestion did not recover after layout");
+    auto rect = popupBounds(window, true);
+    std::cout << "No layout: hidden through " << rounds << " rounds. Caret (" << store->caret.left
+              << "," << store->caret.top << "), recovered ghost (" << rect.left << "," << rect.top << ")\n";
+    OffsetRect(&store->caret, -100, -32);
+    notify();
+    check(wait(nearCaret, 500), "Suggestion did not follow caret");
+    auto original = store->caret;
+    for (RECT bad : {RECT{}, RECT{0, 0, 1, 20}, RECT{original.left, original.top,
+                     original.right, original.top + 513}}) {
+        store->caret = bad;
+        notify();
+        check(wait(hidden, 500), "Empty or invalid geometry left stale ghost");
+        store->caret = original;
+        notify();
+        check(wait(nearCaret, 500), "Valid caret did not restore ghost");
+    }
+    // Some editors finish layout a few frames later without notifying TSF.
+    store->layout = TS_E_NOLAYOUT;
+    store->layoutQueries = 0;
+    notify();
+    check(wait([&] { return hidden() && store->layoutQueries >= 2; }, 500), "Layout was not retried");
+    store->layout = S_OK;
+    check(wait(nearCaret, 500), "Layout did not recover without notification");
+    // A native caret owned by the same control is a valid fallback. A
+    // clipped TSF range must stay hidden even when that caret still exists.
+    check(CreateCaret(focus, nullptr, 1, 20) && SetCaretPos(260, 12), "Create fallback caret");
+    POINT native{260, 12};
+    check(ClientToScreen(focus, &native), "Map fallback caret");
+    store->caret = {native.x, native.y, native.x + 1, native.y + 20};
+    store->layout = TS_E_NOLAYOUT;
+    notify();
+    check(wait(nearCaret, 500), "Native caret fallback missing");
+    store->layout = S_OK;
+    store->clipped = true;
+    notify();
+    check(wait(hidden, 500), "Clipped caret fell through to native position");
+    check(DestroyCaret(), "Remove fallback caret");
+    store->clipped = false;
+    store->caret = original;
+    // The write lock may still see the old line. No layout event accompanies
+    // this move, so the incoming completion itself must refresh the anchor.
+    commit(S_OK);
+    OffsetRect(&store->caret, 100, 32);
+    check(wait(visible, 3000) && nearCaret(), "New suggestion used pre-commit coordinates");
+    store->clipped = true;
+    notify();
+    check(wait(hidden, 500), "Clipped suggestion still displayed");
+    check(!key(VK_TAB) && store->text == L"中华人民共和国的首都是", "Tab accepted hidden ghost");
+    store->clipped = false;
+    std::cout << "Delayed and stale layout, movement, retry, clipping and hidden Tab passed\n";
 }
 
 void registeredKeys(ITfThreadMgrEx* manager, ITfDocumentMgr* document, Store* store,
@@ -312,6 +449,9 @@ void registeredKeys(ITfThreadMgrEx* manager, ITfDocumentMgr* document, Store* st
     success(manager->SetFocus(document), "Focus after activation");
     auto key = [&](UINT code) {
         check(GetFocus() == window && GetForegroundWindow() == window, "Lost test window focus");
+        ComPtr<ITfDocumentMgr> focusedDocument;
+        success(manager->GetFocus(&focusedDocument), "Read focused TSF document");
+        check(focusedDocument.Get() == document, "TSF focus left the synthetic document");
         BOOL eaten = FALSE;
         LPARAM flags = 1 | (MapVirtualKeyW(code, MAPVK_VK_TO_VSC) << 16);
         success(keys->TestKeyDown(code, flags, &eaten), "Test key through TSF");
@@ -325,7 +465,11 @@ void registeredKeys(ITfThreadMgrEx* manager, ITfDocumentMgr* document, Store* st
     };
     check(!key(VK_TAB), "Plain Tab swallowed");
     for (auto c : std::string("NIHAO")) check(key(c), "Pinyin rejected");
-    check(store->text == L"开头ni hao结尾", "Registered inline preedit");
+    if (store->text != L"开头ni hao结尾") {
+        std::cerr << "Synthetic preedit length " << store->text.size() << ", selection "
+                  << store->range.acpStart << "-" << store->range.acpEnd << ", reads " << store->reads << '\n';
+        throw std::runtime_error("Registered inline preedit");
+    }
     check(key(VK_ESCAPE) && store->text == L"开头旧词结尾", "Registered cancellation");
     for (auto c : std::string("NIHAO")) check(key(c), "Pinyin rejected after cancellation");
     check(key(VK_SPACE) && store->text == L"开头你好结尾", "Registered commit");
@@ -349,9 +493,10 @@ void registeredKeys(ITfThreadMgrEx* manager, ITfDocumentMgr* document, Store* st
         using Clock = std::chrono::steady_clock;
         for (std::wstring prefix : {L"中华人民共和国的首都", L"中国的首都"}) {
             replace(prefix);
+            auto select = shiKey(expected.parent_path());
             for (auto c : std::string("SHI")) check(key(c), "Cannot compose shi");
             auto start = Clock::now();
-            check(key(VK_SPACE) && store->text == prefix + L"是", "Synthetic commit mismatch");
+            check(key(select) && store->text == prefix + L"是", "Synthetic commit mismatch");
             while (!popupVisible(window, true) && Clock::now() - start < std::chrono::seconds(20)) {
                 MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 pump(window, false);
@@ -367,6 +512,7 @@ void registeredKeys(ITfThreadMgrEx* manager, ITfDocumentMgr* document, Store* st
         while (Clock::now() - start < std::chrono::milliseconds(200)) pump(window);
         check(key(VK_SPACE) && store->text == L"中华人民共和国", "Registered TSF missed rank");
         std::cout << "Registered TSF accepted reranked Guo\n";
+        ghostLayout(store, key, expected.parent_path());
     }
     ComPtr<ITfDocumentMgr> removed;
     success(manager->AssociateFocus(window, previous.Get(), &removed), "Restore focus association");
@@ -374,7 +520,7 @@ void registeredKeys(ITfThreadMgrEx* manager, ITfDocumentMgr* document, Store* st
                  "Shift and password checks passed\n";
 }
 
-void exercise(HMODULE library, const fs::path& expected, bool ai) {
+void exercise(HMODULE library, const fs::path& expected, bool ai, bool checkContext) {
     const bool installed = !library;
     ComPtr<ITfThreadMgrEx> manager;
     success(CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER,
@@ -389,20 +535,35 @@ void exercise(HMODULE library, const fs::path& expected, bool ai) {
     success(manager->CreateDocumentMgr(&document), "Document");
     ComPtr<Store> store;
     store.Attach(new Store);
-    store->hwnd = installed ? CreateWindowExW(0, L"EDIT", L"    有下文 · 正在验证中文输入，窗口将自动关闭",
+    store->transitory = checkContext;
+    store->hwnd = (installed || ai) ? CreateWindowExW(0, L"EDIT", L"    有下文 · 正在验证中文输入，窗口将自动关闭",
         WS_VISIBLE | WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | ES_MULTILINE,
         (GetSystemMetrics(SM_CXSCREEN)-470)/2, (GetSystemMetrics(SM_CYSCREEN)-95)/2,
         470, 95, nullptr, nullptr, nullptr, nullptr)
         : CreateWindowExW(0, L"EDIT", L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, nullptr, nullptr);
     check(store->hwnd, "Edit window");
-    if (installed) {
+    if (installed || ai) {
         ShowWindow(store->hwnd, SW_SHOWNORMAL);
         UpdateWindow(store->hwnd);
         SetActiveWindow(store->hwnd);
         SetForegroundWindow(store->hwnd);
+        check(GetWindowRect(store->hwnd, &store->viewport), "Layout test window");
+        auto x = store->viewport.left + 190, y = store->viewport.top + 54;
+        store->caret = {x, y, x, y + 20}; // TSF permits zero-width insertion points.
     }
     SetFocus(store->hwnd);
     check(GetFocus() == store->hwnd, "Edit focus");
+    if (!installed && !ai) {
+        Panel panel;
+        Reply reply;
+        put(reply.preedit, L"ni");
+        put(reply.ghost, L"你好");
+        panel.update(store->hwnd, store->caret, reply, store->caret, true);
+        check(panel.ghostVisible(), "Test ghost not visible");
+        panel.update(store->hwnd, store->caret, reply, {}, true);
+        check(!panel.ghostVisible() && popupVisible(store->hwnd, false),
+              "Unknown composition end must hide only the ghost");
+    }
     TfEditCookie cookie{};
     ComPtr<ITfContext> ctx;
     success(document->CreateContext(client, 0, static_cast<ITextStoreACP*>(store.Get()), &ctx, &cookie), "Context");
@@ -414,7 +575,8 @@ void exercise(HMODULE library, const fs::path& expected, bool ai) {
         auto get = reinterpret_cast<HRESULT(WINAPI*)(REFCLSID, REFIID, void**)>(
             GetProcAddress(library, "DllGetClassObject"));
         auto unload = reinterpret_cast<HRESULT(WINAPI*)()>(GetProcAddress(library, "DllCanUnloadNow"));
-        check(get && unload && unload() == S_OK, "Missing COM exports");
+        check(get && unload, "Missing COM exports");
+        check(unload() == S_OK, "TIP already in use before direct activation. Use a portable copy");
         ComPtr<IClassFactory> factory;
         success(get(kProcessor, IID_PPV_ARGS(factory.GetAddressOf())), "Class factory");
         ComPtr<ITfTextInputProcessorEx> tip;
@@ -499,6 +661,48 @@ void exercise(HMODULE library, const fs::path& expected, bool ai) {
         check(store->text == L"开头你好结尾", "Focus loss left stale pinyin");
         check(shifted(VK_OEM_2) && store->text == L"开头你好？结尾" &&
               store->range.acpStart == 5 && store->range.acpEnd == 5, "Editor punctuation or caret");
+        store->clipped = true;
+        check(key('N') && !popupVisible(store->hwnd, false), "Menu at a clipped caret");
+        store->clipped = false;
+        check(key(VK_ESCAPE) && key('N') && popupVisible(store->hwnd, false) && key(VK_ESCAPE),
+              "Restoring a valid caret did not restore candidates");
+        if (checkContext) {
+            // Compare identical edits in the same text store. TSF reads some
+            // text for the composition itself even with prediction disabled.
+            auto compositionReads = [&] {
+                auto original = store->text;
+                check(key('S'), "Context fixture start");
+                auto before = store->reads;
+                check(key('H') && key('I'), "Context fixture pinyin");
+                auto count = store->reads - before;
+                check(key(VK_ESCAPE) && store->text == original, "Context fixture cancellation");
+                return count;
+            };
+            auto transientReads = compositionReads();
+            // Match a regular Electron editor's focused window and TS_STATUS.
+            WNDCLASSW cls{};
+            cls.hInstance = GetModuleHandleW(nullptr);
+            cls.lpszClassName = L"Chrome_WidgetWin_1";
+            cls.lpfnWndProc = DefWindowProcW;
+            check(RegisterClassW(&cls), "Register Chromium test class");
+            auto editor = CreateWindowW(cls.lpszClassName, L"", WS_CHILD | WS_VISIBLE,
+                0, 0, 440, 60, store->hwnd, nullptr, cls.hInstance, nullptr);
+            check(editor, "Chromium editor");
+            SetFocus(editor);
+            check(GetFocus() == editor, "Chromium editor focus");
+            auto editorReads = compositionReads();
+            check(editorReads > transientReads, "Chromium context missing or unknown transient store accessed");
+            store->scope = IS_PRIVATE;
+            reads = store->reads;
+            check(!key('S') && reads == store->reads, "Private Chromium scope accessed");
+            store->scope = IS_DEFAULT;
+            std::cout << "Chromium context reads: " << editorReads << ", unknown transient: "
+                      << transientReads << ", private: 0\n";
+            if (ai) ghostLayout(store.Get(), key, expected.parent_path());
+            SetFocus(store->hwnd);
+            DestroyWindow(editor);
+            UnregisterClassW(cls.lpszClassName, cls.hInstance);
+        }
         success(tip->Deactivate(), "Deactivate");
         check(!host.keys, "Key sink not disconnected");
         constexpr DWORD terminal = TF_TMF_IMMERSIVEMODE | TF_TMF_CONSOLE |
@@ -522,7 +726,8 @@ void exercise(HMODULE library, const fs::path& expected, bool ai) {
         reads = store->reads;
         check(!key('N') && reads == store->reads, "Console accessed password input");
         store->scope = IS_DEFAULT;
-        check(key('N') && key('I') && key(VK_ESCAPE) && store->text == L"开头你好？结尾",
+        auto original = store->text;
+        check(key('N') && key('I') && key(VK_ESCAPE) && store->text == original,
               "Console text-store cancellation");
         ComPtr<TerminalContext> console;
         console.Attach(new TerminalContext(store->hwnd));
@@ -660,16 +865,18 @@ void menuLayout() {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) try {
-    bool ai = argc == 3 && std::wstring_view(argv[2]) == L"--registered-ai";
-    bool installed = ai || (argc == 3 && std::wstring_view(argv[2]) == L"--registered");
-    if (argc != 2 && !installed) return 2;
+    auto mode = argc == 3 ? std::wstring_view(argv[2]) : std::wstring_view{};
+    bool ai = mode == L"--registered-ai" || mode == L"--layout-ai";
+    bool installed = mode == L"--registered-ai" || mode == L"--registered";
+    bool checkContext = mode == L"--context-ai" || mode == L"--layout-ai";
+    if (argc != 2 && !installed && !checkContext) return 2;
     placement();
     menuLayout();
     success(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED), "COM");
     auto library = installed ? nullptr : LoadLibraryExW(argv[1], nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     check(installed || library, "Load TIP");
-    exercise(library, argv[1], ai);
+    exercise(library, argv[1], ai, checkContext);
     if (library) FreeLibrary(library);
     CoUninitialize();
     if (!installed) std::cout << "TSF edit lock, insertion, password, focus, COM and popup checks passed\n";
