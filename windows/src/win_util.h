@@ -46,14 +46,18 @@ inline fs::path userFolder() {
 }
 
 // User dictionaries, model files and settings must never be evaluated with
-// an administrator token inherited from an elevated editor.
+// an administrator token inherited from an elevated editor. A packaged
+// desktop terminal can be immersive without running in an AppContainer.
 inline bool standardProcess() {
     HANDLE raw = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) return false;
     Handle token(raw);
     DWORD size = 0;
     TOKEN_ELEVATION elevated{};
+    DWORD container = 0;
     return GetTokenInformation(raw, TokenElevation, &elevated, sizeof(elevated), &size)
-        && !elevated.TokenIsElevated;
+        && !elevated.TokenIsElevated
+        && GetTokenInformation(raw, TokenIsAppContainer, &container, sizeof(container), &size)
+        && !container;
 }
 }  // namespace yxw

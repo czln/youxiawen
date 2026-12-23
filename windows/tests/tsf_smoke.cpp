@@ -2,6 +2,7 @@
 // text. By default load the in-process server directly, without switching
 // input sources. The opt-in --registered test also exercises TSF key routing.
 #include "tsf.h"
+#include "terminal_context.h"
 #include "panel.h"
 #include "pipe.h"
 #include "win_util.h"
@@ -220,17 +221,18 @@ void pump(HWND hwnd, bool pause = true) {
 
 // Exercise the real registered service and its message-only notification
 // window. Only look at popups owned by this synthetic editor on this thread.
-struct GhostProbe { HWND owner; bool visible; };
-BOOL CALLBACK findGhost(HWND hwnd, LPARAM data) {
-    auto& p = *reinterpret_cast<GhostProbe*>(data);
-    constexpr auto flags = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+struct PopupProbe { HWND owner; bool ghost, visible; };
+BOOL CALLBACK findPopup(HWND hwnd, LPARAM data) {
+    auto& p = *reinterpret_cast<PopupProbe*>(data);
+    constexpr auto flags = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    const auto style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if (GetWindow(hwnd, GW_OWNER) == p.owner && IsWindowVisible(hwnd) &&
-        (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & flags) == flags) p.visible = true;
+        (style & flags) == flags && bool(style & WS_EX_TRANSPARENT) == p.ghost) p.visible = true;
     return TRUE;
 }
-bool ghostVisible(HWND editor) {
-    GhostProbe probe{editor, false};
-    EnumThreadWindows(GetCurrentThreadId(), findGhost, reinterpret_cast<LPARAM>(&probe));
+bool popupVisible(HWND editor, bool ghost) {
+    PopupProbe probe{editor, ghost, false};
+    EnumThreadWindows(GetCurrentThreadId(), findPopup, reinterpret_cast<LPARAM>(&probe));
     return probe.visible;
 }
 
@@ -265,6 +267,12 @@ void registeredKeys(ITfThreadMgrEx* manager, ITfDocumentMgr* document, Store* st
     auto keys = query<ITfKeystrokeMgr>(manager);
     auto profileMgr = query<ITfInputProcessorProfileMgr>(profiles.Get());
     check(keys && profileMgr, "TSF keyboard interfaces");
+    TF_INPUTPROCESSORPROFILE installed{};
+    success(profileMgr->GetProfile(TF_PROFILETYPE_INPUTPROCESSOR, kLanguage, kProcessor, kProfile,
+                                    nullptr, &installed), "Installed profile");
+    // TF_IPP_CAPS_COMLESSSUPPORT and TF_IPP_CAPS_IMMERSIVESUPPORT (Windows SDK).
+    constexpr DWORD requiredCaps = 0x00000008 | 0x00010000;
+    check((installed.dwCaps & requiredCaps) == requiredCaps, "Missing terminal capabilities");
     HKL layouts[256]{};
     int total = GetKeyboardLayoutList(256, layouts);
     HKL chinese = nullptr;
@@ -344,12 +352,12 @@ void registeredKeys(ITfThreadMgrEx* manager, ITfDocumentMgr* document, Store* st
             for (auto c : std::string("SHI")) check(key(c), "Cannot compose shi");
             auto start = Clock::now();
             check(key(VK_SPACE) && store->text == prefix + L"是", "Synthetic commit mismatch");
-            while (!ghostVisible(window) && Clock::now() - start < std::chrono::seconds(20)) {
+            while (!popupVisible(window, true) && Clock::now() - start < std::chrono::seconds(20)) {
                 MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 pump(window, false);
             }
             auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-            check(ghostVisible(window), "No visible ghost window after commit");
+            check(popupVisible(window, true), "No visible ghost window after commit");
             check(key(VK_TAB) && store->text.find(prefix + L"是北京") == 0, "Tab did not accept Beijing");
             std::cout << "Registered TSF commit to visible ghost and accepted Beijing: " << ms << " ms\n";
         }
@@ -478,9 +486,64 @@ void exercise(HMODULE library, const fs::path& expected, bool ai) {
         check(store->text == L"开头你好结尾", "Focus loss left stale pinyin");
         success(tip->Deactivate(), "Deactivate");
         check(!host.keys, "Key sink not disconnected");
-        success(tip->ActivateEx(&host, processorId, TF_TMAE_SECUREMODE), "Secure activation");
-        check(!key('A'), "Secure mode intercepted keys");
-        success(tip->Deactivate(), "Secure deactivation");
+        constexpr DWORD terminal = TF_TMF_IMMERSIVEMODE | TF_TMF_CONSOLE |
+                                   TF_TMAE_NOACTIVATETIP | TF_TMAE_NOACTIVATEKEYBOARDLAYOUT;
+        for (DWORD flags : {DWORD(TF_TMF_SECUREMODE), DWORD(TF_TMF_IMMERSIVEMODE),
+                            terminal | TF_TMF_SECUREMODE, terminal | TF_TMF_UIELEMENTENABLEDONLY,
+                            DWORD(TF_TMF_COMLESS | TF_TMF_SECUREMODE)}) {
+            success(tip->ActivateEx(&host, processorId, flags), "Restricted activation");
+            check(!host.keys && !key('A'), "Restricted mode intercepted keys");
+            success(tip->Deactivate(), "Restricted deactivation");
+        }
+        for (DWORD flags : {DWORD(TF_TMF_COMLESS), DWORD(TF_TMF_CONSOLE)}) {
+            success(tip->ActivateEx(&host, processorId, flags), "Desktop TIP activation");
+            check(bool(host.keys), "Desktop key sink missing");
+            success(tip->Deactivate(), "Desktop TIP deactivation");
+        }
+        success(tip->ActivateEx(&host, processorId, terminal), "Windows Terminal activation");
+        check(bool(host.keys), "Windows Terminal did not get a key sink");
+        keys = host.keys;
+        store->scope = IS_PASSWORD;
+        reads = store->reads;
+        check(!key('N') && reads == store->reads, "Console accessed password input");
+        store->scope = IS_DEFAULT;
+        check(key('N') && key('I') && key(VK_ESCAPE) && store->text == L"开头你好结尾",
+              "Console text-store cancellation");
+        ComPtr<TerminalContext> console;
+        console.Attach(new TerminalContext(store->hwnd));
+        ctx.Reset();
+        success(document->CreateContext(client, 0, static_cast<ITfContextOwnerCompositionSink*>(console.Get()),
+                                        &ctx, &cookie), "Create terminal context");
+        auto source = query<ITfSource>(ctx.Get());
+        DWORD ownerCookie, editCookie;
+        check(bool(source), "Terminal context source");
+        success(source->AdviseSink(TerminalContext::ownerId, static_cast<ITfContextOwner*>(console.Get()),
+                                   &ownerCookie), "Terminal context owner");
+        success(source->AdviseSink(__uuidof(ITfTextEditSink), static_cast<ITfTextEditSink*>(console.Get()),
+                                   &editCookie), "Terminal text sink");
+        success(document->Push(ctx.Get()), "Push terminal context");
+        check(!key(VK_TAB), "Console swallowed idle Tab");
+        // Change only this test thread's keyboard state. Never inject a keystroke.
+        BYTE state[256]{};
+        check(GetKeyboardState(state), "Get test keyboard state");
+        auto control = std::exchange(state[VK_CONTROL], BYTE(0x80));
+        check(SetKeyboardState(state), "Set test modifier");
+        bool shortcut = key('C');
+        state[VK_CONTROL] = control;
+        check(SetKeyboardState(state) && !shortcut, "Console swallowed Ctrl+C");
+        check(key('N') && key(VK_ESCAPE) && !console->composing && console->text.empty(), "Console Escape");
+        shift(VK_LSHIFT);
+        check(!key('N'), "Console swallowed English");
+        shift(VK_RSHIFT);
+        for (auto c : std::string("NIHAO")) check(key(c), "Console spelling rejected");
+        check(console->composing && console->text == L"ni hao", "Console inline spelling");
+        check(popupVisible(store->hwnd, false), "Console candidate window missing");
+        check(key(VK_SPACE) && !console->composing && console->text == L"你好", "Console commit");
+        check(!popupVisible(store->hwnd, false) && !key(VK_TAB), "Console menu or Tab after commit");
+        success(tip->Deactivate(), "Console deactivation");
+        success(source->UnadviseSink(editCookie), "Disconnect terminal edits");
+        success(source->UnadviseSink(ownerCookie), "Disconnect terminal owner");
+        std::cout << "Windows Terminal transient context: candidate window, commit, Escape, Shift and Tab passed\n";
         keys.Reset();
         tip.Reset();
         factory.Reset();

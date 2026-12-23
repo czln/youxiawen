@@ -8,8 +8,6 @@
 namespace yxw {
 namespace {
 constexpr GUID kInputScope{0x1713dd5a, 0x68e7, 0x4a5b, {0x9a,0xf6,0x59,0x2a,0x59,0x5c,0x77,0x8d}};
-constexpr DWORD kUnsupported = TF_TMF_SECUREMODE | TF_TMF_UIELEMENTENABLEDONLY |
-                               TF_TMF_IMMERSIVEMODE | TF_TMF_CONSOLE;
 
 bool compartment(ITfContext* context, REFGUID key) {
     auto manager = query<ITfCompartmentMgr>(context);
@@ -30,11 +28,12 @@ bool passwordWindow(HWND window) {
     return false;
 }
 
-bool available(ITfContext* context) {
+bool available(ITfContext* context, TF_STATUS* status = nullptr) {
     TF_STATUS flags{};
+    if (!status) status = &flags;
     return context && !GetPropW(GetFocus(), L"Youxiawen.PreviewEditor") && !passwordWindow(GetFocus()) &&
-           SUCCEEDED(context->GetStatus(&flags)) &&
-           !(flags.dwDynamicFlags & (TF_SD_READONLY | TF_SD_LOADING)) &&
+           SUCCEEDED(context->GetStatus(status)) &&
+           !(status->dwDynamicFlags & (TF_SD_READONLY | TF_SD_LOADING)) &&
            !compartment(context, GUID_COMPARTMENT_KEYBOARD_DISABLED) &&
            !compartment(context, GUID_COMPARTMENT_EMPTYCONTEXT);
 }
@@ -171,8 +170,14 @@ public:
         client_ = id;
         auto extended = query<ITfThreadMgrEx>(manager);
         DWORD active = 0;
-        if (extended) extended->GetActiveFlags(&active);
-        if (((active | flags) & kUnsupported) || !standardProcess()) return S_OK;
+        if (extended && FAILED(extended->GetActiveFlags(&active))) return S_OK;
+        flags |= active;
+        // Windows Terminal is a desktop console even when TSF marks its
+        // packaged process immersive. Other immersive hosts stay disabled.
+        if ((flags & (TF_TMF_SECUREMODE | TF_TMF_UIELEMENTENABLEDONLY)) ||
+            ((flags & TF_TMF_IMMERSIVEMODE) && !(flags & TF_TMF_CONSOLE)) ||
+            !standardProcess()) return S_OK;
+        console_ = (flags & TF_TMF_CONSOLE) != 0;
         auto keys = query<ITfKeystrokeMgr>(manager);
         auto source = query<ITfSource>(manager);
         HRESULT hr = !keys || !source ? E_NOINTERFACE : source->AdviseSink(__uuidof(ITfThreadMgrEventSink),
@@ -327,7 +332,8 @@ private:
     }
     bool edit(ITfContext* ctx, TfEditCookie cookie, Key key) {
         auto selected = selection(ctx, cookie);
-        if (!selected || !normalScope(ctx, cookie, selected.Get()) || !available(ctx) ||
+        TF_STATUS status{};
+        if (!selected || !normalScope(ctx, cookie, selected.Get()) || !available(ctx, &status) ||
             ctx != context_.Get() || focus_ != GetFocus()) {
             if (ctx == context_.Get()) composition_.cancel(ctx, cookie);
             clear();
@@ -347,7 +353,10 @@ private:
             return false;
         }
         auto text = input_.commit();
-        bool predict = input_.wantsContext() && editCookie_ != TF_INVALID_COOKIE && timer_;
+        // A terminal only owns the current composition. Don't read command
+        // context, send it to the model, or compete with shell completion.
+        bool predict = !console_ && !(status.dwStaticFlags & TF_SS_TRANSITORY) &&
+                       input_.wantsContext() && editCookie_ != TF_INVALID_COOKIE && timer_;
         auto target = composition_.active() ? composition_.range() : selected;
         if (!target) { clear(); return false; }
         std::wstring prefix, suffix;
@@ -430,6 +439,7 @@ private:
     TfClientId client_ = 0;
     DWORD documentCookie_ = TF_INVALID_COOKIE, focusCookie_ = TF_INVALID_COOKIE, editCookie_ = TF_INVALID_COOKIE;
     bool enabled_ = false, shift_ = false, ownEdit_ = false, midLine_ = false, layoutPending_ = false;
+    bool console_ = false;
     HWND timer_ = nullptr, focus_ = nullptr;
     RECT caret_{}, end_{};
     Composition composition_;
