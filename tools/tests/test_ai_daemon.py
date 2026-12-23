@@ -1,4 +1,5 @@
 import json
+import math
 import stat
 import sys
 import tempfile
@@ -8,9 +9,11 @@ import unittest
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import ai_daemon as ad  # noqa: E402
+import chinese_words as cw  # noqa: E402
 import pinyin_dict as pd  # noqa: E402
 
 
@@ -395,6 +398,126 @@ class AIDaemonUnitTests(unittest.TestCase):
             self.assertTrue(r_part["show"])
             self.assertTrue(r_part["replace_composing"])
             self.assertEqual(r_part["text"], "把路存一下")
+
+    def test_single_composing_character_completes_word_without_caching_weak_tail(self):
+        def completion(payload):
+            if payload["n_predict"] == 1:
+                token, prob = ("开", .92) if payload["prompt"].endswith("打") else ("打", .83)
+                return {"completion_probabilities": [{"top_probs": [{"token": token, "prob": prob}]}]}
+            tail = [("文件", .12)]
+            if payload["prompt"].endswith("打"):
+                tail.insert(0, ("开", .92))
+            return {"content": "".join(t for t, _ in tail), "completion_probabilities": [
+                {"token": token, "logprob": math.log(p)} for token, p in tail
+            ]}
+
+        server = mock.Mock(proc=None, model_path=None, cfg={}, completion=mock.Mock(side_effect=completion))
+        with tempfile.TemporaryDirectory() as tmp:
+            state = ad.DaemonState(
+                model_path=Path(tmp) / "unused.gguf", corpus_path=None, history_path=None,
+                llama_server=server, decoder_cfg={"heal_tokens": False}, vocab_loader=lambda: cw.FALLBACK_VOCAB,
+                pinyin_matcher=pd.PinyinMatcher(char_pinyin={"打": ("da",)}),
+            )
+            state.initialize(start_llama=False)
+            query = dict(app="test", session="compose", threshold=.20)
+            plain = state.predict(dict(query, prefix="请先", session="plain", req_id=1))
+            self.assertEqual((plain["show"], plain["text"]), (True, "打开"))
+            first = state.predict(dict(query, prefix="请先", req_id=1,
+                                       composing={"pinyin": "da", "preview": "打", "candidates": ["打"]}))
+            self.assertEqual((first["show"], first["text"], first["matched_head"]), (True, "打开", "打"))
+            requests = server.completion.call_count
+            warm = state.predict(dict(query, prefix="请先打", req_id=2))
+            self.assertEqual((warm["show"], warm["text"]), (True, "开"))
+            self.assertEqual(server.completion.call_count, requests)
+            state.predict(dict(query, prefix="请先打开", req_id=3))
+            self.assertGreater(server.completion.call_count, requests)
+
+    def test_two_tabs_retrieve_the_next_phrase_from_the_new_context(self):
+        # The first message has no second phrase. Only a fresh retrieval
+        # after the first acceptance can find the two supporting examples.
+        weak = {"completion_probabilities": [{"top_probs": [{"token": "其他", "prob": .01}]}]}
+        server = mock.Mock(proc=None, model_path=None, cfg={}, completion=mock.Mock(return_value=weak))
+        state = ad.DaemonState(
+            model_path=Path("unused.gguf"), corpus_path=None, history_path=None,
+            llama_server=server, decoder_cfg={"heal_tokens": False}, vocab_loader=lambda: cw.FALLBACK_VOCAB,
+            pinyin_matcher=mock.Mock(),
+        )
+        state.initialize(start_llama=False)
+        ctx = dict(app="test", session="two-tabs")
+        for text in ("记得仔细检查一下单元测试", "让同事再检查一下单元测试", "请先帮我检查一下"):
+            self.assertTrue(state.record(dict(ctx, text=text))["recorded"])
+        prefix = "请先帮我"
+        for req_id, expected in enumerate(("检查一下", "单元测试", ""), start=1):
+            result = state.predict(dict(ctx, prefix=prefix, req_id=req_id, history=[], threshold=.20))
+            self.assertEqual((result["show"], result["text"]), (bool(expected), expected))
+            prefix += result["text"]
+        self.assertEqual(prefix, "请先帮我检查一下单元测试")
+
+    def test_two_shared_characters_do_not_justify_an_unrelated_weak_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dec = FakeDecoder(pred="提交更改", score=.08, step1_probs=[("现在", .80)])
+            state = self._make_state(Path(tmp), dec, threshold=.20)
+            query = dict(app="test", session="shared", prefix="我们",
+                         composing={"pinyin": "xianzai", "preview": "现在", "candidates": ["现在"]})
+            with mock.patch.object(state._memory, "prefix_memory_candidates", return_value=[("提交申请", .60)]):
+                self.assertFalse(state.predict(dict(query, req_id=1))["show"])
+                dec.pred = "提交"
+                self.assertEqual(state.predict(dict(query, req_id=2))["text"], "现在提交")
+
+    def test_superseded_decodes_cannot_populate_the_next_phrase_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for composing in (None, {"pinyin": "xianzai", "preview": "现在", "candidates": ["现在"]}):
+                with self.subTest(composing=composing):
+                    dec = FakeDecoder(pred="检查设置", step1_probs=[("现在", .80)])
+                    state = self._make_state(Path(tmp), dec)
+                    query = dict(app="test", session="late", prefix="我们")
+                    original = dec.predict
+
+                    def superseded(*args, **kwargs):
+                        state.supersede_pending("test", "late", 2)
+                        return original(*args, **kwargs)
+
+                    with mock.patch.object(dec, "predict", side_effect=superseded):
+                        stale = state.predict(dict(query, req_id=1, composing=composing))
+                    self.assertTrue(stale["stale"])
+                    dec.pred = "核对版本"
+                    updated = state.predict(dict(query, req_id=3, prefix="我们现在" if composing else "我们"))
+                    self.assertEqual(updated["text"], "核对版本")
+                    self.assertEqual(len(dec.calls), 2)
+
+    def test_superseded_cache_hit_is_not_returned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dec = FakeDecoder(pred="检查设置")
+            state = self._make_state(Path(tmp), dec)
+            query = dict(app="test", session="late-cache", prefix="我们")
+            self.assertTrue(state.predict(dict(query, req_id=1))["show"])
+            state.supersede_pending("test", "late-cache", 3)
+            old = state.predict(dict(query, req_id=2))
+            self.assertTrue(old["stale"])
+            self.assertEqual((old["show"], old["text"]), (False, ""))
+            self.assertEqual(state.predict(dict(query, req_id=4))["text"], "检查设置")
+            self.assertEqual(len(dec.calls), 1)
+
+    def test_composing_is_superseded_while_preparing_cache_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dec = FakeDecoder(pred="检查设置", step1_probs=[("现在", .80)])
+            state = self._make_state(Path(tmp), dec)
+            ctx = dict(app="test", session="late-warm")
+            make_key = state._cache_key
+
+            def supersede(*args, **kwargs):
+                if dec.calls:  # Skip the step-1 key prepared before the rollout.
+                    state.supersede_pending("test", "late-warm", 2)
+                return make_key(*args, **kwargs)
+
+            with mock.patch.object(state, "_cache_key", side_effect=supersede):
+                old = state.predict(dict(ctx, req_id=1, prefix="我们", composing={
+                    "pinyin": "xianzai", "preview": "现在", "candidates": ["现在"],
+                }))
+            self.assertTrue(old["stale"])
+            dec.pred = "核对版本"
+            self.assertEqual(state.predict(dict(ctx, req_id=3, prefix="我们现在"))["text"], "核对版本")
+            self.assertEqual(len(dec.calls), 2)
 
     def test_bare_list_marker_suppressed_and_no_l1_contamination(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -13,6 +13,7 @@ from inference import probe
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGES = ROOT / "build/standalone"
 LABEL = "local.inputmethod.BlueRows.ai"
+SOURCE_INFO = plistlib.loads((ROOT / "ime/Info.plist").read_bytes())
 
 
 def run(*args, expected=0, cwd=None):
@@ -61,6 +62,8 @@ def verify_brand(app, name, executable, suffix=""):
     assert info["CFBundleDisplayName"] == info["CFBundleName"] == name
     assert info["CFBundleIdentifier"] == identifier + suffix
     assert info["CFBundleExecutable"] == executable and (contents / "MacOS" / executable).is_file()
+    for key in ("CFBundleShortVersionString", "CFBundleVersion"):
+        assert info[key] == SOURCE_INFO[key], (app.name, key, info[key], SOURCE_INFO[key])
     assert int(info["CFBundleVersion"]) > 8
     assert not (res / "Rime.icns").exists() and not (res / "rime.pdf").exists()
     icons = ["Youxiawen.icns"]
@@ -112,7 +115,7 @@ def exercise(work, inference, offline, launchd=False, backend_smoke=None):
     verify_signature(app)
     verify_brand(app, "有下文", "Youxiawen")
     verify_brand(helper.parents[2], "有下文 AI 设置", "YouxiawenSetup", ".settings")
-    print("Packaged names, icon files and IMK identifiers passed", flush=True)
+    print("Packaged versions, names, icon files and IMK identifiers passed", flush=True)
     print("升级后请实机核对输入菜单中的名称和图标，以及光标旁的切换提示和展开列表中的「下」图标。", flush=True)
     assert binary.is_file() and helper.is_file() and not plist.exists() and not models.exists()
     assert (profile / "custom_phrase.txt").read_bytes() == b""

@@ -1,0 +1,58 @@
+name: Verify Windows installer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Run worker, installer and shared version checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -X utf8 -B -m unittest discover -s windows/tests
+          python -X utf8 -B -m unittest discover -s tools/tests -p test_release_versions.py
+          python -X utf8 -B -m unittest discover -s tools/tests -p test_private_server.py
+      - name: Build CPU and CUDA packages and test inference
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -X utf8 -B packaging/tests/fetch_light.py
+          python -X utf8 -B windows/build.py
+          python -X utf8 -B windows/tests/ci_verify.py --inference light
+          python -X utf8 -B windows/build.py --cuda
+          python -X utf8 -B windows/tests/ci_verify.py --cuda --expect-cpu-fallback --inference light
+      - name: Check binary versions and both installer choices
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $expected = python -B -c "import plistlib; print(plistlib.load(open('ime/Info.plist', 'rb'))['CFBundleShortVersionString'])"
+          foreach ($directory in @('build/windows/Youxiawen', 'build/windows/cuda/Youxiawen')) {
+            foreach ($file in @('Youxiawen.exe', 'YouxiawenEngine.exe', 'YouxiawenTIP.dll', 'YouxiawenTIP32.dll')) {
+              $info = (Get-Item (Join-Path $directory $file)).VersionInfo
+              $version = [Version]::new($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart)
+              if ($version -ne [Version]"$expected.0" -or $info.ProductVersion -ne $expected) {
+                throw "Unexpected version for $directory/$file ($version, $($info.ProductVersion))"
+              }
+            }
+          }
+          python -X utf8 -B windows/package_installer.py
+          Expand-Archive -LiteralPath build/windows/Youxiawen-Windows-Installer-x64.zip -DestinationPath installer-check
+          foreach ($variant in @('CPU', 'CUDA')) {
+            powershell.exe -NoProfile -NonInteractive -File installer-check/Youxiawen-Installer/Setup.ps1 -Backend $variant -VerifyOnly
+          }

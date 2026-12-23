@@ -44,7 +44,7 @@ if str(TOOLS_DIR) not in sys.path:
 import chinese_words as cw  # noqa: E402
 import ai_resources  # noqa: E402
 import redaction as ce  # noqa: E402
-from decoder import CompletionDecoder, trim_suffix_overlap  # noqa: E402
+from decoder import CompletionDecoder, direct_suffix_overlap, trim_suffix_overlap  # noqa: E402
 from identifier_index import IdentifierIndex  # noqa: E402
 from pinyin_dict import PinyinMatcher, normalize_pinyin  # noqa: E402
 from retriever import PersonalMemory, has_meaningful_prefix, strip_list_marker  # noqa: E402
@@ -58,6 +58,20 @@ DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_PORT = 18181
 DEFAULT_LLAMA_PORT = 18180
 DEFAULT_THRESHOLD = 0.20
+# Keep the offline phrase replay on the same decoding settings as the IME.
+DEFAULT_DECODER_CFG = {
+    "heal_tokens": True,
+    "beam_width": 2,
+    "n_predict": 10,
+    "stop": ("\n",),
+    "early_exit_prob": 0.03,
+    "ext_bar": 0.25,
+    "ngram_weight": 0.25,
+    "fast_dominance": True,
+    "dominance_prob": 0.42,
+    "dominance_ratio": 2.5,
+    "id_slot": 0,
+}
 DEFAULT_IDLE_UNLOAD_SEC = 900.0
 CACHE_TTL_SEC = 30.0
 CACHE_MAX_SIZE = 256
@@ -686,20 +700,10 @@ class DaemonState:
         self._booting = False
         self._wake_lock = threading.Lock()
         self._decoder_factory = decoder_factory
-        self._decoder_cfg = {
-            "heal_tokens": True,
-            "beam_width": 2,
-            "n_predict": 10,
-            "stop": ["\n"],
-            "early_exit_prob": 0.03,
-            "ext_bar": 0.25,
-            "ngram_weight": 0.25,
-            "fast_dominance": True,
-            "dominance_prob": 0.42,
-            "dominance_ratio": 2.5,
-            "id_slot": 0,
-            **(decoder_cfg or {}),
-        }
+        # Truncation and Shift+Tab must consult the same dictionary, including
+        # when the Windows worker or a test supplies a custom vocabulary.
+        self._seg_vocab = vocab_loader() if vocab_loader else cw.load_vocab()
+        self._decoder_cfg = {**DEFAULT_DECODER_CFG, "phrase_vocab": self._seg_vocab, **(decoder_cfg or {})}
 
         self._ready = False
         self._ready_lock = threading.Lock()
@@ -720,8 +724,6 @@ class DaemonState:
         if self._parallel_rerank:
             self._decoder_cfg["inference_cache"] = self._inference_cache
 
-        # Load segmentation dictionary once (gracefully falls back to built-in vocab).
-        self._seg_vocab = vocab_loader() if vocab_loader else cw.load_vocab()
         self._pinyin = pinyin_matcher if pinyin_matcher is not None else PinyinMatcher()
 
         # Seed corpus + live user history — re-screen EVERY row against current rules (R4).
@@ -923,6 +925,16 @@ class DaemonState:
             return False
         with self._latest_req_lock:
             return req_id < self._latest_req_by_session.get(session_key, -1)
+
+    def _cache_if_current(self, session_key: str, req_id: int, entries: dict[str, dict]) -> bool:
+        # Serialize the final check and both potential warm writes with
+        # registration of a newer keystroke. Keys are computed outside the lock.
+        with self._latest_req_lock:
+            if req_id > 0 and req_id < self._latest_req_by_session.get(session_key, -1):
+                return False
+            for key, value in entries.items():
+                self._cache.put(key, value)
+            return True
 
     def _register_rerank_req_id(self, session_key: str, req_id: int) -> None:
         if req_id <= 0:
@@ -1147,10 +1159,17 @@ class DaemonState:
     def _is_pure_han(text: str) -> bool:
         return bool(text) and all("\u4e00" <= ch <= "\u9fff" for ch in text)
 
-    def _compute_composing_first_word(self, text: str, matched_head: str) -> str:
+    def _compute_composing_first_word(self, text: str, matched_head: str, *, finish_word: bool = False) -> str:
         if not text:
             return ""
         if matched_head and text.startswith(matched_head):
+            if finish_word and len(matched_head) < len(text):
+                # A cross-token abbreviation may end inside a word (重新启|动).
+                end = 0
+                for segment in cw.segment_words(text, self._seg_vocab):
+                    end += len(segment)
+                    if end >= len(matched_head):
+                        return text[:end]
             return matched_head
         return self._compute_first_word(text)
 
@@ -1273,6 +1292,33 @@ class DaemonState:
             self._step1_cache.put(key, {"probs": probs})
         return probs
 
+    def _recent_pinyin_head(
+        self, prefix: str, raw_pinyin: str, history: list[str], session_history: list[str],
+    ) -> str:
+        """Resolve a repeated, unambiguous opening omitted from retrieval to avoid prompt duplication."""
+        if len(raw_pinyin) < 3 or len(strip_list_marker(prefix).strip()) < 4 or not HAN_RE.search(prefix):
+            return ""
+        # Only count separate records already screened in this session at request
+        # start. Client-supplied prompt history alone cannot supply evidence.
+        heads = []
+        for sentence in session_history:
+            sentence = sentence[:200]
+            if sentence not in history or prefix not in sentence:
+                continue
+            # A repeated prefix within one record cannot count as multiple votes.
+            if sentence.count(prefix) > 1:
+                return ""
+            after = sentence.partition(prefix)[2]
+            ok, n = self._pinyin.match_prefix(after, raw_pinyin)
+            if ok and n:
+                heads.append(after[:n])
+        if len(heads) < 2 or len(set(heads)) != 1:
+            return ""
+        head = heads[0]
+        if len(head) >= 3 or (len(head) == 2 and self._pinyin.is_full_pinyin_match(head, raw_pinyin)):
+            return head
+        return ""
+
     def _predict_composing(
         self,
         t0: float,
@@ -1282,6 +1328,7 @@ class DaemonState:
         app_label: str,
         session: str,
         history: list[str],
+        session_history: list[str],
         in_msg: str,
         prefix: str,
         composing: dict,
@@ -1301,8 +1348,6 @@ class DaemonState:
 
         # Lock-free (<1ms) mixed Chinese-English code identifier completion with strict Mandarin
         # pinyin non-interference arbitration (does NOT acquire _gpu_lock).
-        with self._mem_lock:
-            sess_hist_snap = list(self._session_history.get(session_key, ()))
         id_match = self._ident_index.match_composing(
             raw_input=raw_input,
             preview=preview,
@@ -1312,7 +1357,7 @@ class DaemonState:
             history=history[-4:],
             source=source,
             seg_vocab=self._seg_vocab,
-            session_history=self._screen_history(sess_hist_snap),
+            session_history=session_history,
             suffix=full_suffix,
         )
         if id_match is not None and id_match.score >= threshold:
@@ -1445,20 +1490,29 @@ class DaemonState:
         for tok, p in step1:
             consider_head(tok, p, "llm_step1")
 
+        # Recent messages are excluded from examples. Use only the typed head
+        # here; ordinary causal retrieval must justify the rest after the head.
+        recent = "" if line_suffix.strip() else self._recent_pinyin_head(
+            eff_prefix, raw_pinyin, history, session_history,
+        )
+
+        def rime_probability(word: str) -> float:
+            direct = step1_map.get(word, 0.0)
+            if direct:
+                return direct
+            # A token shared by competing readings (检查 in 检查仪 / 检查一)
+            # says nothing about the disputed syllable. Keep explicit support.
+            return sum(p for tok, p in step1 if tok.startswith(word) or (
+                word.startswith(tok) and (word == recent or not recent.startswith(tok))
+            ))
+
         # (b) Rime preview & top-5 candidates
         if eff_preview and self._is_pure_han(eff_preview):
-            # Look up direct token prob or prefix mass from step-1 distribution
-            p_hint = step1_map.get(eff_preview, 0.0)
-            if p_hint == 0.0:
-                p_hint = sum(p for tok, p in step1 if tok.startswith(eff_preview) or eff_preview.startswith(tok))
-            consider_head(eff_preview, p_hint, "rime_preview")
+            consider_head(eff_preview, rime_probability(eff_preview), "rime_preview")
 
         for rc in rime_cands:
             if rc and rc != eff_preview and self._is_pure_han(rc):
-                p_hint = step1_map.get(rc, 0.0)
-                if p_hint == 0.0:
-                    p_hint = sum(p for tok, p in step1 if tok.startswith(rc) or rc.startswith(tok))
-                consider_head(rc, p_hint, "rime_cand")
+                consider_head(rc, rime_probability(rc), "rime_cand")
 
         # (c) Check causal L1 memory for exact eff_prefix + pinyin-matching continuations
         l1_candidates: list[tuple[str, float]] = []
@@ -1475,8 +1529,10 @@ class DaemonState:
                 consider_head(head_tok, 0.18, "l1_exact")
                 l1_candidates.append((after, 0.55))
 
-        if not head_pool:
-            # No pinyin-consistent head found
+        if recent:
+            consider_head(recent, 0.18, "l1_recent")
+
+        def no_reading() -> dict:
             return {
                 "show": False,
                 "text": "",
@@ -1486,10 +1542,33 @@ class DaemonState:
                 "score": 0.0,
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 "req_id": req_id,
+                "stale": self._is_stale(session_key, req_id),
             }
 
-        ranked_heads = sorted(head_pool.values(), key=lambda x: x[2], reverse=True)
-        best_head, best_hlen, best_hscore, best_src = ranked_heads[0]
+        if not head_pool:
+            return no_reading()
+        best_head, best_hlen, best_hscore, best_src = max(head_pool.values(), key=lambda x: x[2])
+
+        # A three-initial abbreviation often spans several model tokens.
+        # Rime can offer an unrelated but very fluent word. When the whole
+        # reading lacks support, use the same single rollout to finish a
+        # contextually likely stem, then check *all* letters before caching.
+        unsupported_initials = (
+            not line_suffix.strip() and len(raw_pinyin) >= 3
+            and best_hlen == len(best_head) == len(raw_pinyin) and best_head != recent
+            and best_src in ("rime_preview", "rime_cand")
+            and not self._pinyin.is_full_pinyin_match(best_head, raw_pinyin)
+            and not any(p >= 0.005 and tok.startswith(best_head) for tok, p in step1)
+        )
+        if unsupported_initials:
+            for tok, prob in step1:
+                if prob < 0.005:
+                    break
+                if (0 < len(tok) < len(raw_pinyin) and self._is_pure_han(tok)
+                        and not self._pinyin.match_prefix(tok, raw_pinyin)[0]
+                        and self._pinyin.is_partial_pinyin_prefix(tok, raw_pinyin)[0]):
+                    best_head, best_hlen, best_hscore, best_src = tok, len(tok), prob, "llm_stem"
+                    break
 
         # Ensure matched_head reflects the Han characters aligned with raw_pinyin
         matched_head = best_head[:best_hlen] if best_hlen <= len(best_head) else best_head
@@ -1502,24 +1581,23 @@ class DaemonState:
         rollout_case = {**case, "prefix": rollout_prefix, "suffix": full_suffix}
         extra_cands = list(mem.prefix_memory_candidates(rollout_case, max_cands=3))
         seen_extra = {t for t, _ in extra_cands}
-        mem_bridged = False
-        if line_suffix.strip():
-            for txt_e, _ in extra_cands:
-                if txt_e and trim_suffix_overlap(txt_e, line_suffix) != txt_e:
-                    mem_bridged = True
-                    break
         for after_txt, l1_s in l1_candidates:
             if after_txt.startswith(best_head) and len(after_txt) > len(best_head):
                 tail_txt = after_txt[len(best_head) :]
-                if line_suffix.strip() and trim_suffix_overlap(tail_txt, line_suffix) != tail_txt:
-                    mem_bridged = True
                 if tail_txt not in seen_extra:
                     seen_extra.add(tail_txt)
                     extra_cands.append((tail_txt, l1_s))
+        needs_memory = unsupported_initials and best_src != "llm_stem"
+        if needs_memory and not any(t and c >= 0.40 for t, c in extra_cands):
+            # No possible evidence for this reading. Skip a model call whose
+            # fluent continuation could never make the unverified head valid.
+            return no_reading()
+        # A head alone bridges the gap only if the remembered text after it
+        # starts directly with the existing suffix (or its recorded prefix).
+        mem_bridged = bool(line_suffix.strip()) and any(
+            direct_suffix_overlap(tail, line_suffix) for tail, _ in extra_cands if tail
+        )
         rerank_fn = lambda cand: mem.ngram_bonus(rollout_case, cand)  # noqa: E731
-
-        # If head itself already extends beyond matched_head, keep that tail
-        head_tail = best_head[len(matched_head) :] if best_head.startswith(matched_head) else ""
 
         with self._gpu_lock:
             if self._is_stale(session_key, req_id):
@@ -1541,6 +1619,7 @@ class DaemonState:
                     rerank_bonus_fn=rerank_fn,
                     extra_candidates=extra_cands,
                     cache_prompt=True,
+                    **({"initial_chars": len(best_head)} if isinstance(self._decoder, CompletionDecoder) else {}),
                     **({"suffix": full_suffix} if line_suffix.strip() else {}),
                 )
             except Exception as exc:
@@ -1562,18 +1641,52 @@ class DaemonState:
         raw_scores = res.get("scores") or {}
         cont_score = float(raw_scores.get("combined", 0.0))
         fim_close_prob = float(raw_scores.get("fim_close_prob", 0.0))
-        dec_bridged = bool(raw_scores.get("bridged_suffix", False))
+        # Overlap after an insertion cannot justify a bare head if the
+        # composing gate subsequently drops that insertion.
+        dec_bridged = not cont_text and bool(raw_scores.get("bridged_suffix", False))
         if line_suffix.strip() and cont_text:
             cont_text = trim_suffix_overlap(cont_text, line_suffix)
+
+        # The decoder discounts a lone character for a standalone suggestion.
+        # A strong next token can complete a word already being composed,
+        # e.g. 打 + 开 or 整理 + 好. Do not revive the discarded tail.
+        p_first = float(raw_scores.get("p_first", 0.0))
+        if (len(cont_text) == 1 and best_head + cont_text in self._seg_vocab
+                and p_first >= self._decoder_cfg["dominance_prob"]):
+            cont_score = max(cont_score, p_first)
+
+        # Dynamic composing continuation gate:
+        # Prevent weak unbacked `cont_text` from piggybacking on a strong `best_head`.
+        p_head_norm = min(1.0, max(0.0, best_hscore))
+        head_extends = len(best_head) > len(matched_head)
+        head_resolves_abbrev = len(best_head) >= 2 and best_head != eff_preview
+        head_bridges_mid = bool(line_suffix.strip()) and len(best_head) >= 1 and (
+            dec_bridged or mem_bridged or fim_close_prob >= 0.15 or p_head_norm >= 0.15
+        )
+        head_useful_alone = head_extends or head_resolves_abbrev or head_bridges_mid
+        # A shared opening does not back conflicting text after the split.
+        l1_backs_cont = bool(cont_text) and any(
+            c >= 0.40 and (t == cont_text or (len(cont_text) >= 2 and t.startswith(cont_text)))
+            for t, c in extra_cands
+        )
+        weak_cont_suppressed = False
+        cont_was_dropped = False
+        if cont_text and not l1_backs_cont:
+            if head_useful_alone and cont_score < max(threshold, 0.24):
+                cont_text = ""
+                cont_was_dropped = True
+            elif not head_useful_alone and cont_score < max(threshold * 0.85, 0.16):
+                cont_text = ""
+                cont_was_dropped = True
+                weak_cont_suppressed = True
+
         full_text = best_head + cont_text
-        post_head_cont = head_tail + cont_text
         if line_suffix.strip():
             full_text = trim_suffix_overlap(full_text, line_suffix)
-            post_head_cont = trim_suffix_overlap(post_head_cont, line_suffix)
 
-        # Combine head plausibility with continuation confidence
-        p_head_norm = min(1.0, max(0.0, best_hscore))
-        eff_cont_score = max(cont_score, fim_close_prob) if (line_suffix.strip() and not cont_text) else cont_score
+        # Combine head plausibility with continuation confidence (never reuse score from a dropped tail!)
+        kept_cont_score = 0.0 if cont_was_dropped else cont_score
+        eff_cont_score = max(kept_cont_score, fim_close_prob) if (line_suffix.strip() and not cont_text) else kept_cont_score
         if best_src == "l1_exact":
             score = min(1.0, max(eff_cont_score, 0.50 * eff_cont_score + 0.50 * min(1.0, p_head_norm + 0.35)))
         elif best_src == "llm_step1" and (
@@ -1603,22 +1716,30 @@ class DaemonState:
                 if dec_bridged or fim_close_prob >= 0.25:
                     score = max(score, 0.62)
 
-        # Speculative Prefetch Cache Warming:
-        # Warm the 30s LRU cache for post-commit `/predict` under (eff_prefix + matched_head)
-        # AND (eff_prefix + eff_preview) when preview matches the predicted text.
-        if post_head_cont:
-            warm_key_matched = self._cache_key(
-                source, session, history, in_msg, eff_prefix + matched_head, suffix=full_suffix, mem_version=mem_ver
-            )
-            self._cache.put(warm_key_matched, {"text": post_head_cont, "score": cont_score})
-        if eff_preview and full_text.startswith(eff_preview) and len(full_text) > len(eff_preview):
-            rem_after_preview = full_text[len(eff_preview) :]
-            warm_key_prev = self._cache_key(
-                source, session, history, in_msg, eff_prefix + eff_preview, suffix=full_suffix, mem_version=mem_ver
-            )
-            self._cache.put(warm_key_prev, {"text": rem_after_preview, "score": cont_score})
+        if best_src == "llm_stem":
+            valid, n = self._pinyin.match_prefix(full_text, raw_pinyin)
+            if not valid or n <= len(best_head):
+                return no_reading()
+            matched_head = full_text[:n]
+        elif needs_memory and not l1_backs_cont:
+            return no_reading()
 
-        if self._is_stale(session_key, req_id):
+        first_word = self._compute_composing_first_word(
+            full_text, matched_head, finish_word=best_src in ("llm_stem", "l1_recent")
+        )
+        # Warm only the remainder of the final phrase. Accepting it in full
+        # must re-evaluate the next phrase against the updated context.
+        warm_score = kept_cont_score if cont_text else max(kept_cont_score, p_head_norm)
+        warm_entries = {}
+        for accepted in dict.fromkeys((matched_head, eff_preview, first_word)):
+            if not accepted or not full_text.startswith(accepted) or len(accepted) >= len(full_text):
+                continue
+            warm_key = self._cache_key(
+                source, session, history, in_msg, eff_prefix + accepted, suffix=full_suffix, mem_version=mem_ver
+            )
+            warm_entries[warm_key] = {"text": full_text[len(accepted):], "score": warm_score}
+
+        if not self._cache_if_current(session_key, req_id, warm_entries):
             return {
                 "show": False,
                 "text": "",
@@ -1642,9 +1763,8 @@ class DaemonState:
         bridged_mid_sentence = bool(line_suffix.strip()) and len(full_text) >= 1 and (
             dec_bridged or mem_bridged or fim_close_prob >= 0.15 or p_head_norm >= 0.15
         )
-        useful = adds_beyond_head or resolves_abbrev or bridged_mid_sentence
+        useful = (not weak_cont_suppressed) and (adds_beyond_head or resolves_abbrev or bridged_mid_sentence)
         show = bool(full_text) and useful and score >= threshold
-        first_word = self._compute_composing_first_word(full_text, matched_head) if show else ""
 
         return {
             "show": show,
@@ -1812,6 +1932,7 @@ class DaemonState:
                 app_label=app_label,
                 session=session,
                 history=history,
+                session_history=fallback_hist,
                 in_msg=in_msg,
                 prefix=prefix,
                 composing=composing,
@@ -1848,6 +1969,17 @@ class DaemonState:
 
         cache_key = self._cache_key(source, session, history, in_msg, prefix, suffix=full_suffix, mem_version=mem_ver)
         cached = self._cache.get(cache_key)
+        # A cache hit can also belong to a superseded keystroke.
+        if self._is_stale(session_key, req_id):
+            return {
+                "show": False,
+                "text": "",
+                "first_word": "",
+                "score": 0.0,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "req_id": req_id,
+                "stale": True,
+            }
         if cached is not None:
             text = cached["text"]
             score = cached["score"]
@@ -1859,18 +1991,6 @@ class DaemonState:
                 "score": round(score, 4),
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 "req_id": req_id,
-            }
-
-        # Check stale before waiting for GPU lock.
-        if self._is_stale(session_key, req_id):
-            return {
-                "show": False,
-                "text": "",
-                "first_word": "",
-                "score": 0.0,
-                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                "req_id": req_id,
-                "stale": True,
             }
 
         case = {
@@ -1929,11 +2049,8 @@ class DaemonState:
         if line_suffix.strip() and text:
             text = trim_suffix_overlap(text, line_suffix)
         score = float((res.get("scores") or {}).get("combined", 0.0)) if text else 0.0
-        # Cache only when prediction succeeded so transient failures are retried.
-        self._cache.put(cache_key, {"text": text, "score": score})
-
         # If a newer keystroke arrived for this session during decode, suppress outdated suggestion.
-        if self._is_stale(session_key, req_id):
+        if not self._cache_if_current(session_key, req_id, {cache_key: {"text": text, "score": score}}):
             return {
                 "show": False,
                 "text": "",
@@ -2502,10 +2619,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS, help="Seed corpus JSONL path")
     ap.add_argument("--history", type=Path, default=DEFAULT_HISTORY, help="Live history JSONL path")
     ap.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD, help="Default confidence threshold")
-    ap.add_argument("--beam-width", type=int, default=2, help="Beam width (default 2 for interactive latency)")
-    ap.add_argument("--n-predict", type=int, default=10, help="Max predicted tokens (default 10)")
-    ap.add_argument("--ext-bar", type=float, default=0.25, help="Extension bar cutoff (default 0.25)")
-    ap.add_argument("--ngram-weight", type=float, default=0.25, help="L2 n-gram bonus weight (default 0.25)")
+    ap.add_argument("--beam-width", type=int, default=DEFAULT_DECODER_CFG["beam_width"],
+                    help="Beam width (default %(default)s)")
+    ap.add_argument("--n-predict", type=int, default=DEFAULT_DECODER_CFG["n_predict"],
+                    help="Max predicted tokens (default %(default)s)")
+    ap.add_argument("--ext-bar", type=float, default=DEFAULT_DECODER_CFG["ext_bar"],
+                    help="Extension bar cutoff (default %(default)s)")
+    ap.add_argument("--ngram-weight", type=float, default=DEFAULT_DECODER_CFG["ngram_weight"],
+                    help="L2 n-gram bonus weight (default %(default)s)")
     ap.add_argument("--ctx-size", type=int, default=2048, help="llama-server ctx size (default 2048)")
     ap.add_argument("--n-parallel", type=int, default=2, help="llama-server parallel KV slots (default 2)")
     ap.add_argument("--n-threads", type=int, default=2, help="llama-server CPU threads (default 2)")
@@ -2562,16 +2683,10 @@ def main(argv: list[str] | None = None) -> int:
         llama_server=llama,
         idle_unload_sec=args.idle_unload_sec,
         decoder_cfg={
-            "heal_tokens": True,
             "beam_width": args.beam_width,
             "n_predict": args.n_predict,
             "ext_bar": args.ext_bar,
             "ngram_weight": args.ngram_weight,
-            "early_exit_prob": 0.03,
-            "fast_dominance": True,
-            "dominance_prob": 0.42,
-            "dominance_ratio": 2.5,
-            "id_slot": 0,
         },
     )
 

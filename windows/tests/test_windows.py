@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -186,6 +187,36 @@ class WorkerTests(unittest.TestCase):
                                            "replace_composing": True}
         self.request = {"prefix": "我们准备", "suffix": "流程", "id": 17, "pinyin": "ceshi",
                         "candidates": ["侧视", "测试"], "history": ["不能进入推理"], "model": "invalid"}
+
+    def test_tab_chain_only_publishes_the_common_phrase_then_waits_at_the_fork(self):
+        def complete(req):
+            prompt = req["prompt"]
+            if req["n_predict"] == 1:
+                options = [("保留", .48), ("删除", .47)] if prompt.endswith("查看一下") else [("查看", .39), ("查", .38)]
+                return {"completion_probabilities": [{"top_probs": [
+                    {"token": t, "prob": p} for t, p in options
+                ]}]}
+            if prompt.endswith("查看"):
+                tokens = ["一下", "，", "保留", "原文"]
+            elif prompt.endswith("查"):
+                tokens = ["看", "一下", "，", "删除", "原文"]
+            else:
+                tokens = ["原文"]
+            return {"content": "".join(tokens), "stop_type": "eos",
+                    "completion_probabilities": [{"token": t, "logprob": math.log(.99)} for t in tokens]}
+
+        server = mock.Mock(proc=None, model_path=None, cfg={"n_parallel": 2}, completion=mock.Mock(side_effect=complete))
+        with tempfile.TemporaryDirectory() as tmp:
+            state = daemon.DaemonState(
+                model_path=Path(tmp) / "mock.gguf", llama_server=server, history_path=None, corpus_path=None,
+                decoder_cfg={"heal_tokens": False}, vocab_loader=lambda: {"查看", "一下", "原文"},
+                pinyin_matcher=mock.Mock(), parallel_rerank=True,
+            )
+            state.initialize(start_llama=False)
+            one = worker.answer(state, {"id": 1, "prefix": "请先"}, .20, False)
+            self.assertEqual(one, {"id": 1, "text": "查看一下", "first": "查看"})
+            two = worker.answer(state, {"id": 2, "prefix": "请先" + one["text"]}, .20, False)
+            self.assertEqual(two, {"id": 2})
 
     def test_composing_and_order(self):
         result = worker.answer(self.state, self.request, 0.45, True)

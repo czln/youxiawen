@@ -631,13 +631,7 @@ final class SquirrelInputController: IMKInputController, CandidateActions {
     rerankToggle.target = self
     rerankToggle.state = aiClient.isRerankEnabled ? .on : .off
 
-    for (index, preset) in AICompletionClient.presets.enumerated() {
-      let item = menu.addItem(withTitle: preset.title, action: #selector(selectAIPreset(_:)), keyEquivalent: "")
-      item.target = self
-      item.tag = index
-      item.state = aiClient.preset == preset.id ? .on : .off
-      item.isEnabled = aiClient.isEnabled
-    }
+    addAIPresetItems(to: menu)
 
     menu.addItem(.separator())
 
@@ -682,11 +676,6 @@ final class SquirrelInputController: IMKInputController, CandidateActions {
       clearRerankState()
       if isComposing { rimeUpdate() }
     }
-  }
-  @objc func selectAIPreset(_ sender: NSMenuItem) {
-    let presets = AICompletionClient.presets
-    guard sender.tag >= 0 && sender.tag < presets.count else { return }
-    NSApp.squirrelAppDelegate.aiClient.preset = presets[sender.tag].id
   }
   @objc func startAIService() {
     NSApp.squirrelAppDelegate.aiClient.startService()

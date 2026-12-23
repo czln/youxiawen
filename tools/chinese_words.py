@@ -41,6 +41,7 @@ FALLBACK_VOCAB: frozenset[str] = frozenset({
     # Everyday verbs & adjectives
     "看看", "看一下", "看到", "看见", "觉得", "认为", "知道", "明白", "理解", "发现", "感觉", "希望",
     "开始", "结束", "继续", "停止", "完成", "准备", "打算", "决定", "尝试", "试试", "试一下",
+    "打开", "复现", "整理", "整理好",
     "今天", "明天", "昨天", "现在", "目前", "最近", "后来", "最后", "首先", "其次", "最终",
     "时候", "地方", "东西", "事情", "情况", "问题", "原因", "结果", "方法", "方式", "过程", "部分",
     "没有", "不是", "不会", "不好", "不对", "不错", "没问题", "可以的", "好的", "行啊", "谢谢",
@@ -225,33 +226,41 @@ class CompactWordSet:
         return self._count > 0
 
     def __contains__(self, word: object) -> bool:
-        if not isinstance(word, str):
-            return False
-        length = len(word)
+        return isinstance(word, str) and (self._matches(word, len(word)) or word in self._overflow)
+
+    def has_longer_prefix(self, prefix: str) -> bool:
+        """Whether a longer segmentable word starts with this BMP Han fragment."""
+        return bool(prefix) and any(
+            self._matches(prefix, length) for length in range(len(prefix) + 1, MAX_WORD_LEN + 1)
+        )
+
+    def _matches(self, text: str, length: int) -> bool:
+        # Each first-character bucket is sorted by the raw UTF-16LE bytes.
+        # Comparing just the prefix keeps that order and avoids a second index.
         blob = self._blobs.get(length)
-        if blob is not None:
-            c0 = ord(word[0])
-            rng = self._ranges[length].get(c0)
-            if rng is not None:
-                lo, hi = rng
-                stride = 2 * length
-                key = word.encode("utf-16-le")
-                if len(key) == stride:
-                    # Binary search directly on fixed-width byte slice without decoding strings.
-                    is_bytes = isinstance(blob, bytes)
-                    while lo < hi:
-                        mid = (lo + hi) >> 1
-                        off = mid * stride
-                        raw = blob[off : off + stride]
-                        rec = raw if is_bytes else raw.tobytes()
-                        if rec < key:
-                            lo = mid + 1
-                        elif rec > key:
-                            hi = mid
-                        else:
-                            return True
-                    return False
-        return word in self._overflow
+        if blob is None or not text:
+            return False
+        rng = self._ranges[length].get(ord(text[0]))
+        if rng is None:
+            return False
+        key = text.encode("utf-16-le")
+        width = len(key)
+        if width != 2 * len(text):
+            return False
+        lo, hi = rng
+        stride = 2 * length
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            off = mid * stride
+            raw = blob[off : off + width]
+            rec = raw if isinstance(raw, bytes) else raw.tobytes()
+            if rec < key:
+                lo = mid + 1
+            elif rec > key:
+                hi = mid
+            else:
+                return True
+        return False
 
     def __iter__(self) -> Iterator[str]:
         for length in sorted(self._blobs.keys()):

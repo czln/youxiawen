@@ -8,7 +8,8 @@ trap 'rm -f "$tmpbin" "$tmpbin_layout"' EXIT
 xcrun swiftc -swift-version 5 -DHAS_FLOATING_LAYOUT_COORDINATOR -sdk "$sdk" -target arm64-apple-macos14 \
   -module-cache-path "${TMPDIR:-/tmp}/bluerows-swiftcache" \
   "$root/InputClientIdentity.swift" "$root/FloatingLayoutCoordinator.swift" "$root/GhostPanel.swift" \
-  "$root/StandaloneAI.swift" "$root/AICompletionClient.swift" "$root/tests/AICompletionClientTests.swift" \
+  "$root/StandaloneAI.swift" "$root/AICompletionClient.swift" "$root/AIPresetMenu.swift" \
+  "$root/tests/AICompletionClientTests.swift" \
   -o "$tmpbin"
 "$tmpbin"
 

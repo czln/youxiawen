@@ -5,6 +5,8 @@ import InputMethodKit
 final class PilotDelegate: NSObject, NSApplicationDelegate {
   let ghostPanel = GhostPanel()
   let panel: BluePanel? = BluePanel()
+  let presetSuite = "youxiawen.test.presets.\(UUID().uuidString)"
+  lazy var aiClient = makeClient(presetSuite).0
 }
 
 final class BluePanel: NSPanel {
@@ -16,7 +18,7 @@ extension NSApplication {
   var squirrelAppDelegate: PilotDelegate { delegate as! PilotDelegate }
 }
 
-final class SquirrelInputController: NSObject {
+final class SquirrelInputController: IMKInputController {
   var isServerActive = true
   var isComposing = false
   var preedit: String = ""
@@ -126,6 +128,85 @@ struct TestRunner {
     let delegate = PilotDelegate()
     app.delegate = delegate
 
+    // Exercise IMK's real selector dispatch. The sender is a command dictionary.
+    do {
+      let ai = delegate.aiClient
+      let defaults = UserDefaults(suiteName: delegate.presetSuite)!
+      defer { defaults.removePersistentDomain(forName: delegate.presetSuite) }
+      let ctrl = SquirrelInputController()
+      let input = MockIMKTextInput()
+      func presetMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        ctrl.addAIPresetItems(to: menu)
+        return menu
+      }
+      func checked() -> [String] {
+        presetMenu().items.filter { $0.state == .on }.map(\.title)
+      }
+      expect(checked() == ["均衡体验（默认）"], "A fresh menu should select balanced")
+      var thresholds: [Double] = []
+      var lateReply: (() -> Void)?
+      ai.predictTransport = { req, cb in
+        let body = try! JSONSerialization.jsonObject(with: req.httpBody!) as! [String: Any]
+        thresholds.append(body["threshold"] as? Double ?? -1)
+        lateReply = {
+          cb(jsonData(["show": true, "text": "提醒我", "first_word": "提醒", "score": 0.8,
+                       "latency_ms": 10, "req_id": body["req_id"]!]), httpResp(200), nil)
+        }
+        return nil
+      }
+      input.text = "明天"
+      for (id, title, threshold) in [("active", "积极提示（高频体验）", 0.12),
+                                     ("strict", "高确信（少而准）", 0.45),
+                                     ("balanced", "均衡体验（默认）", 0.20)] {
+        let menu = presetMenu()
+        guard let item = menu.item(withTitle: title) else {
+          expect(false, "Missing preset menu item \(title)")
+          continue
+        }
+        expect(item.target === ctrl, "The input controller should handle \(id)")
+        ctrl.doCommand(by: item.action, command: [kIMKCommandMenuItemName as String: item,
+                                                  kIMKCommandClientName as String: input])
+        expect(checked() == [title], "Reopening the menu should check only \(id)")
+        let reloaded = AICompletionClient(defaults: defaults, installation: nil)
+        expect(reloaded.preset == id && reloaded.threshold == threshold, "Failed to persist \(id)")
+        let before = NSRange(location: input.text.utf16.count, length: 0)
+        input.text += "开会"
+        input.sel = NSRange(location: input.text.utf16.count, length: 0)
+        ai.didAcceptTab(text: "开会", app: "presets", client: input, controller: ctrl,
+                        fallbackRect: ctrl.lastCaretRect, preInsertSelection: before)
+      }
+      expect(thresholds == [0.12, 0.45, 0.20], "Next prediction must use each selected threshold")
+
+      let menu = presetMenu()
+      let active = menu.item(withTitle: "积极提示（高频体验）")!
+      menu.performActionForItem(at: menu.index(of: active))
+      expect(ai.preset == "active", "Direct AppKit menu selection should also work")
+      lateReply?()
+      pumpRunLoop(0.03)
+      expect(ctrl.shownSuggestions.isEmpty, "A late reply from the previous preset must be ignored")
+      ctrl.isComposing = true
+      input.marked = NSRange(location: input.sel.location, length: 2)
+      ai.didUpdateComposition(rawPinyin: "ni", preview: "你", candidates: ["你"], app: "presets",
+                              client: input, controller: ctrl, anchor: ctrl.lastCaretRect)
+      pumpRunLoop(0.10)
+      expect(thresholds.count == 4 && thresholds.last == 0.12, "Composing should use the new preset")
+
+      ctrl.selectAIPreset(nil)
+      ctrl.selectAIPreset([kIMKCommandMenuItemName as String: "invalid"])
+      let invalid = NSMenuItem(title: "", action: active.action, keyEquivalent: "")
+      for tag in [-1, AICompletionClient.presets.count] {
+        invalid.tag = tag
+        ctrl.selectAIPreset(invalid)
+      }
+      expect(ai.preset == "active", "Malformed commands should not change the selected preset")
+      ai.isEnabled = false
+      expect(presetMenu().items.allSatisfy { !$0.isEnabled }, "Disabled completion must disable presets")
+      ctrl.selectAIPreset(menu.item(withTitle: "均衡体验（默认）"))
+      expect(ai.preset == "active", "A stale menu must not change a disabled preset")
+    }
+
     // IMK may mint a different identifier on every read, even for one ongoing composition.
     do {
       let identity = InputClientIdentity()
@@ -149,6 +230,51 @@ struct TestRunner {
       let fallback = identity.resolve(for: host) { nil }
       identity.reset()
       expect(identity.resolve(for: host) { nil } != fallback, "A new activation must not inherit an anonymous ID")
+    }
+
+    // Each accepted phrase must be included once in the next request. A
+    // delayed reply from the previous cursor position cannot replace it.
+    do {
+      let (ai, _) = makeClient("youxiawen.test.phrases")
+      let ctrl = SquirrelInputController()
+      let input = MockIMKTextInput()
+      var requests: [[String: Any]] = []
+      var replies: [(String) -> Void] = []
+      ai.predictTransport = { req, cb in
+        let body = try! JSONSerialization.jsonObject(with: req.httpBody!) as! [String: Any]
+        requests.append(body)
+        replies.append { text in
+          cb(jsonData(["show": true, "text": text, "first_word": text, "score": 0.8,
+                       "latency_ms": 24, "req_id": body["req_id"] as! Int]), httpResp(200), nil)
+          pumpRunLoop(0.03)
+        }
+        return nil
+      }
+      input.text = "帮我把这个问题"
+      input.sel = NSRange(location: input.text.utf16.count, length: 0)
+      func accept(_ phrase: String) {
+        let before = input.sel
+        input.text += phrase
+        input.sel.location = input.text.utf16.count
+        ai.didAcceptTab(text: phrase, app: "phrases", client: input, controller: ctrl,
+                        fallbackRect: ctrl.lastCaretRect, preInsertSelection: before)
+      }
+      accept("复现一下")
+      expect(requests.count == 1, "Tab should immediately request a new phrase")
+      if requests.count == 1 {
+        expect(requests[0]["prefix"] as? String == input.text, "First phrase duplicated or missing")
+        replies[0]("再提交")
+        expect(ctrl.shownSuggestions.map { $0.text } == ["再提交"], "Next phrase should be visible")
+        accept("再提交")
+        expect(requests.count == 2, "Accepting twice should dispatch two requests")
+        if requests.count == 2 {
+          expect(requests[1]["prefix"] as? String == input.text, "Second phrase duplicated or missing")
+          expect(requests[1]["session"] as? String == requests[0]["session"] as? String, "Session changed")
+          replies[0]("过期建议")
+          replies[1]("修复")
+          expect(ctrl.shownSuggestions.map { $0.text } == ["再提交", "修复"], "Stale phrase displayed")
+        }
+      }
     }
 
     // Test #1: Server-ACK-gated recentHistory (rejected, timeout, allow_history=false, out-of-order seq)

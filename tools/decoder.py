@@ -21,18 +21,117 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Collection
 
+import chinese_words as cw
 import eval_metrics as em
 
 SENT_END_RE = em.SENT_END_RE
 CLAUSE_RE = re.compile(r"[，,、：:]")
+_FULL_CLAUSE_CHARS: frozenset[str] = frozenset("，、：")
+_TECH_PREV_RE = re.compile(r"[A-Za-z0-9_.]")
+_TECH_NEXT_RE = re.compile(r"[A-Za-z0-9_/]")
+_CONTRACT_APOS_RE = re.compile(r"(?<=[A-Za-z])'(?=[A-Za-z])")
+_OPEN_CLOSE_PAIRS: dict[str, str] = {
+    "(": ")",
+    "（": "）",
+    "[": "]",
+    "【": "】",
+    "{": "}",
+    "《": "》",
+    "“": "”",
+    "‘": "’",
+}
+_CLOSE_TO_OPEN: dict[str, str] = {v: k for k, v in _OPEN_CLOSE_PAIRS.items()}
+_SYM_QUOTES: frozenset[str] = frozenset(('"', "'", "`"))
+_BRACKETS = re.escape("".join(_OPEN_CLOSE_PAIRS) + "".join(_CLOSE_TO_OPEN))
+_PAIRED_TOKEN = re.compile(rf"""\\.|`+|["'{_BRACKETS}]""")
+
+
+def _is_clause_delim_at(full_text: str, pos: int) -> bool:
+    """Context-aware clause delimiter check preserving technical tokens (12:30, std::vector, 65,536)."""
+    if pos < 0 or pos >= len(full_text):
+        return False
+    ch = full_text[pos]
+    if ch in _FULL_CLAUSE_CHARS:
+        return True
+    prev_ch = full_text[pos - 1] if pos > 0 else ""
+    next_ch = full_text[pos + 1] if pos + 1 < len(full_text) else ""
+    if ch == ",":
+        return not (prev_ch.isdigit() and next_ch.isdigit())
+    if ch == ":":
+        if prev_ch == ":" or next_ch == ":":
+            return False
+        if full_text[pos : pos + 3] == "://":
+            return False
+        if prev_ch and next_ch and _TECH_PREV_RE.match(prev_ch) and _TECH_NEXT_RE.match(next_ch):
+            return False
+        return True
+    return False
+
+
+def _find_clause_delim(full_text: str, start: int, end: int) -> int | None:
+    for pos in range(max(0, start), min(len(full_text), end)):
+        if _is_clause_delim_at(full_text, pos):
+            return pos
+    return None
+
+
+def _balanced_prefix_length(prefix: str, text: str, suffix: str) -> int:
+    """Find the earliest unclosed opener introduced by the suggestion."""
+    line = prefix + text + suffix
+    begin, end = len(prefix), len(prefix) + len(text)
+    stack: list[tuple[str, int]] = []
+    quote = None
+    start = -1
+    bridged: dict[str, int] = {}
+    for match in _PAIRED_TOKEN.finditer(line):
+        token, pos = match[0], match.start()
+        if token.startswith("\\") or (token == "'" and _CONTRACT_APOS_RE.match(line, pos)):
+            continue
+        if quote is not None:
+            # Other quotes and brackets in strings / code spans are literal.
+            if token == quote:
+                if begin <= start < end <= pos:
+                    bridged[quote] = start
+                quote = None
+        elif token[0] in _SYM_QUOTES:
+            # A final quote after an ASCII word may close unseen left context.
+            prev = line[pos - 1] if pos else ""
+            if not prefix and pos == end - 1 and prev.isascii() and (prev.isalnum() or prev == "_"):
+                continue
+            if token == "'" and prev in ("s", "S") and line[pos + 1:pos + 2].isspace():
+                continue
+            quote, start = token, pos
+        elif token in _OPEN_CLOSE_PAIRS:
+            stack.append((token, pos))
+        elif stack and _CLOSE_TO_OPEN.get(token) == stack[-1][0]:
+            stack.pop()
+    if quote is not None:
+        # A balanced pair wholly to the right cannot supply our closing quote.
+        stack.append((quote, bridged.get(quote, start)))
+    return min((pos - begin for _, pos in stack if begin <= pos < end), default=len(text))
+
 
 FIM_PREFIX_TOKEN = "<|fim_prefix|>"
 FIM_SUFFIX_TOKEN = "<|fim_suffix|>"
 FIM_MIDDLE_TOKEN = "<|fim_middle|>"
 FIM_STOP_TOKENS: tuple[str, ...] = ("\n", "<|fim_pad|>", "<|endoftext|>", "<|file_sep|>")
-_PUNCT_OR_DELIM_CHARS: frozenset[str] = frozenset(".,;:!?。，；：！？、/\\_-()[]{}'\"`")
+_PUNCT_OR_DELIM_CHARS = frozenset(".,;:!?。，；：！？、/\\_-()[]{}'\"`") | frozenset(_CLOSE_TO_OPEN)
+_HAN_CHAR = re.compile(r"[\u3400-\u9fff]")
+_IDENTIFIER = re.compile(r"[.\\/-]*[A-Za-z0-9_]+(?:[.\\/:-]+[A-Za-z0-9_]+)*")
+
+
+def direct_suffix_overlap(text: str, line_suffix: str) -> int:
+    """Length in text that directly matches the right context, ignoring edge spaces.
+
+    A short anchor is enough to suppress duplicate text, but not to endorse a
+    closure when both strings continue differently after the anchor.
+    """
+    left, right = text.strip(), line_suffix.strip()
+    if not left or not right or not (left.startswith(right) or right.startswith(left)):
+        return 0
+    return len(text) - len(text.lstrip()) + min(len(left), len(right))
 
 
 def trim_suffix_overlap(pred: str, line_suffix: str) -> str:
@@ -94,6 +193,20 @@ DEFAULT_CFG: dict = {
     "fast_dominance": False,
     "dominance_prob": 0.42,
     "dominance_ratio": 2.5,
+    # Dynamic confidence truncation (active when ext_bar > 0.0 and dynamic_truncation=True)
+    "dynamic_truncation": True,
+    "ext_mid_chars": 4,
+    "ext_mid_bar": 0.45,
+    "ext_long_chars": 7,
+    "ext_long_bar": 0.78,
+    "ext_cum_short": 0.22,
+    "ext_cum_mid": 0.32,
+    "ext_cum_long": 0.65,
+    "ext_max_unbacked_chars": 14,
+    "ext_cap_soft_prob": 0.95,
+    "cliff_prev_min": 0.55,
+    "cliff_abs_bar": 0.38,
+    "cliff_ratio": 0.50,
 }
 
 
@@ -408,6 +521,20 @@ class CompletionDecoder:
         self.fast_dominance: bool = bool(merged["fast_dominance"])
         self.dominance_prob: float = float(merged["dominance_prob"])
         self.dominance_ratio: float = float(merged["dominance_ratio"])
+        self.dynamic_truncation: bool = bool(merged["dynamic_truncation"])
+        self._phrase_vocab: Collection[str] | None = merged.get("phrase_vocab")
+        self.ext_mid_chars: int = max(2, int(merged["ext_mid_chars"]))
+        self.ext_mid_bar: float = float(merged["ext_mid_bar"])
+        self.ext_long_chars: int = max(self.ext_mid_chars, int(merged["ext_long_chars"]))
+        self.ext_long_bar: float = float(merged["ext_long_bar"])
+        self.ext_cum_short: float = float(merged["ext_cum_short"])
+        self.ext_cum_mid: float = float(merged["ext_cum_mid"])
+        self.ext_cum_long: float = float(merged["ext_cum_long"])
+        self.ext_max_unbacked_chars: int = max(4, int(merged["ext_max_unbacked_chars"]))
+        self.ext_cap_soft_prob: float = float(merged["ext_cap_soft_prob"])
+        self.cliff_prev_min: float = float(merged["cliff_prev_min"])
+        self.cliff_abs_bar: float = float(merged["cliff_abs_bar"])
+        self.cliff_ratio: float = float(merged["cliff_ratio"])
         srv_cfg = getattr(server, "cfg", None) or {}
         self.seed: int = int(merged.get("seed", srv_cfg.get("seed", 42)))
 
@@ -1094,7 +1221,14 @@ class CompletionDecoder:
             s_lps.append(lp)
         return s_pieces, s_lps
 
-    def _rollout_single_greedy(self, prompt: str, cache_prompt: bool) -> _RolledCandidate:
+    def _rollout_single_greedy(
+        self,
+        prompt: str,
+        cache_prompt: bool,
+        *,
+        prefix: str = "",
+        initial_chars: int = 0,
+    ) -> _RolledCandidate:
         use_stops = self._sentence_stops() if (self.heal_tokens or self.ext_bar > 0.0) else self.stop
         d = self._raw_completion({
             "prompt": prompt,
@@ -1131,7 +1265,9 @@ class CompletionDecoder:
                 sent_pieces=sent_pieces,
                 healed_chars=0,
             )
-        pred, kept_lps, kept_pieces = self._apply_truncation(raw, sent_pieces, sent_lps)
+        pred, kept_lps, kept_pieces = self._apply_truncation(
+            raw, sent_pieces, sent_lps, prefix=prefix, initial_chars=initial_chars
+        )
         return _RolledCandidate(
             pred=pred,
             raw=raw,
@@ -1142,7 +1278,16 @@ class CompletionDecoder:
             healed_chars=0,
         )
 
-    def _rollout_branch(self, prompt: str, cand: _Step1Cand, cache_prompt: bool) -> _RolledCandidate:
+    def _rollout_branch(
+        self,
+        prompt: str,
+        cand: _Step1Cand,
+        cache_prompt: bool,
+        *,
+        allow_staged: bool = True,
+        prefix: str = "",
+        initial_chars: int = 0,
+    ) -> _RolledCandidate:
         lp0 = _safe_log(cand.p_cal)
         m_term = SENT_END_RE.search(cand.suffix)
         if m_term is not None or self.n_predict <= 1:
@@ -1150,7 +1295,9 @@ class CompletionDecoder:
             pieces = [cand.suffix]
             lps = [lp0]
             sent_pieces, sent_lps = self._trim_at_sentence_end(pieces, lps)
-            pred, kept_lps, kept_pieces = self._apply_truncation(raw, sent_pieces, sent_lps)
+            pred, kept_lps, kept_pieces = self._apply_truncation(
+                raw, sent_pieces, sent_lps, prefix=prefix, initial_chars=initial_chars
+            )
             return _RolledCandidate(
                 pred=pred,
                 raw=raw,
@@ -1178,7 +1325,7 @@ class CompletionDecoder:
         # Otherwise use the full original prompt and budget (no re-tokenizing
         # partial output, including split UTF-8 and punctuation at the edge).
         full = self.n_predict - 1
-        staged = cache_prompt and self._inference_cache is not None and self.ext_bar > 0 and full > 3
+        staged = allow_staged and cache_prompt and self._inference_cache is not None and self.ext_bar > 0 and full > 3
         for budget in ((3, full) if staged else (full,)):
             d = self._raw_completion({**payload, "n_predict": budget})
             raw = cand.suffix + d.get("content", "")
@@ -1193,12 +1340,22 @@ class CompletionDecoder:
                     break
                 # A comma can still be rescued by the next token. Only stop
                 # if even a certain continuation would be discarded.
-                _, kept, _ = self._apply_truncation(raw, pieces, lps, next_probability=1.0)
+                early, kept, _ = self._apply_truncation(
+                    raw, pieces, lps, next_probability=1.0, prefix=prefix, initial_chars=initial_chars,
+                    check_boundary=False,
+                )
                 if len(kept) < len(pieces):
+                    head = prefix[-initial_chars:] if initial_chars > 0 else ""
+                    if self.dynamic_truncation and self._cut_needs_lookahead(
+                        head + "".join(pieces), len(head) + len(early)
+                    ):
+                        continue
                     break
 
         sent_pieces, sent_lps = self._trim_at_sentence_end(pieces, lps)
-        pred, kept_lps, kept_pieces = self._apply_truncation(raw, sent_pieces, sent_lps)
+        pred, kept_lps, kept_pieces = self._apply_truncation(
+            raw, sent_pieces, sent_lps, prefix=prefix, initial_chars=initial_chars
+        )
         return _RolledCandidate(
             pred=pred,
             raw=raw,
@@ -1209,6 +1366,23 @@ class CompletionDecoder:
             healed_chars=cand.healed_chars,
         )
 
+    def _cut_needs_lookahead(self, text: str, limit: int) -> bool:
+        """Can an unseen token change the provisional boundary (e.g. 人 | 工智 + 能)?"""
+        if not 0 < limit < len(text):
+            return False
+        if text[limit - 1].isascii():
+            return all(c in "./\\-_:" for c in text[limit:])
+        if not all(_HAN_CHAR.fullmatch(c) for c in text[limit - 1:]):
+            return False
+        start = max(0, len(text) - cw.MAX_WORD_LEN + 1)
+        if start >= limit:
+            return False
+        vocab = self._get_phrase_vocab()
+        if not isinstance(vocab, cw.CompactWordSet):
+            # No prefix index on custom word sets. Don't scan them on the hot path.
+            return True
+        return any(vocab.has_longer_prefix(text[i:]) for i in range(start, limit))
+
     def _apply_truncation(
         self,
         raw: str,
@@ -1216,8 +1390,13 @@ class CompletionDecoder:
         lps: list[float],
         *,
         next_probability: float = 0.0,
+        memory_backed_len: int = 0,
+        prefix: str = "",
+        suffix: str = "",
+        initial_chars: int = 0,
+        check_boundary: bool = True,
     ) -> tuple[str, list[float], list[str]]:
-        """Truncate at first sentence terminator [。！？!?；;\\n] and apply ext_bar trailing confidence cut."""
+        """Truncate at sentence terminator and apply dynamic progressive confidence/clause/cliff cuts."""
         if not pieces or len(pieces) != len(lps):
             pred_only = em.truncate_prediction(raw)
             return (pred_only, lps, pieces) if pred_only else ("", [], [])
@@ -1225,81 +1404,414 @@ class CompletionDecoder:
             pred_only = em.truncate_prediction("".join(pieces))
             return (pred_only, lps, pieces) if pred_only else ("", [], [])
 
-        clause_drop_bar = min(0.85, max(self.ext_bar * 1.8, self.ext_bar + 0.16))
+        dyn = self.dynamic_truncation
+        clause_drop_bar = (
+            min(0.85, max(self.ext_bar * 2.2, self.ext_bar + 0.37))
+            if dyn
+            else min(0.85, max(self.ext_bar * 1.8, self.ext_bar + 0.16))
+        )
+        line_prefix = prefix.rsplit("\n", 1)[-1] if prefix else ""
+
+        # Precompute sentence-trimmed pieces and full line text so context-aware clause checks
+        # (`12:30`, `127.0.0.1:18181`, `std::vector`, `65,536`) see exact neighbors across tokens.
+        eff_pieces: list[str] = []
+        eff_ends: list[bool] = []
+        for piece in pieces:
+            if not piece:
+                break
+            m_end = SENT_END_RE.search(piece)
+            eff_pieces.append(piece[: m_end.start()] if m_end else piece)
+            eff_ends.append(m_end is not None)
+            if m_end is not None:
+                break
+        full_text = "".join(eff_pieces)
+        full_ctx = line_prefix + full_text
+        ctx_offset = len(line_prefix)
+
+        def _unbacked_violation(eff_len: int, p_tok: float, next_cum: float, prev_p: float, prev_is_clause: bool) -> bool:
+            if dyn:
+                if eff_len < self.ext_mid_chars:
+                    step_bar = self.ext_bar
+                    cum_bar = self.ext_cum_short
+                elif eff_len < self.ext_long_chars:
+                    step_bar = max(self.ext_bar, self.ext_mid_bar)
+                    cum_bar = self.ext_cum_mid
+                else:
+                    step_bar = max(self.ext_bar, self.ext_long_bar)
+                    cum_bar = self.ext_cum_long
+                if eff_len >= self.ext_max_unbacked_chars and p_tok < self.ext_cap_soft_prob:
+                    return True
+                if p_tok < step_bar or next_cum < cum_bar:
+                    return True
+                if (
+                    prev_p >= self.cliff_prev_min
+                    and p_tok < self.cliff_abs_bar
+                    and p_tok < prev_p * self.cliff_ratio
+                ):
+                    return True
+                if prev_is_clause and p_tok < clause_drop_bar:
+                    return True
+                return False
+            if p_tok < self.ext_bar:
+                return True
+            if prev_is_clause and p_tok < clause_drop_bar:
+                return True
+            return False
+
         acc_pieces: list[str] = []
         acc_lps: list[float] = []
         acc_chars = 0
+        p_tail_cum = 1.0
+        prev_p = 1.0
+        was_cut = False
 
-        for i, (piece, lp) in enumerate(zip(pieces, lps)):
-            if not piece:
-                # Trailing stop token (e.g. '\n' stripped from content)
+        for i, (eff_piece, had_end) in enumerate(zip(eff_pieces, eff_ends)):
+            lp = lps[i]
+            if not eff_piece and had_end:
                 break
             p_tok = math.exp(lp) if lp > -60.0 else 0.0
-            m_end = SENT_END_RE.search(piece)
-            eff_piece = piece[: m_end.start()] if m_end else piece
+            eff_len = initial_chars + acc_chars
+            piece_len = len(eff_piece)
+            fully_backed = (acc_chars + piece_len) <= memory_backed_len
+            straddling = (acc_chars < memory_backed_len) and not fully_backed
+            prev_is_clause = bool(
+                acc_pieces and acc_pieces[-1] and _is_clause_delim_at(full_ctx, ctx_offset + acc_chars - 1)
+            )
+            next_cum = p_tail_cum * p_tok if eff_len >= 2 else p_tail_cum
 
-            if m_end and m_end.start() == 0:
-                break
-
-            # Once >= 2 chars are already generated, enforce ext_bar & post-clause drop
-            if acc_chars >= 2:
-                if p_tok < self.ext_bar:
-                    break
-                prev_last = acc_pieces[-1][-1] if (acc_pieces and acc_pieces[-1]) else ""
-                if prev_last and CLAUSE_RE.match(prev_last) and p_tok < clause_drop_bar:
-                    # Drop dangling trailing clause delimiter if previous piece was pure delimiter
-                    self._strip_trailing_clause_delim(acc_pieces, acc_lps)
-                    break
-
-            # Check if eff_piece itself introduces a secondary clause break after >= 2 chars
-            m_cl = CLAUSE_RE.search(eff_piece)
-            if m_cl is not None and (acc_chars + m_cl.start()) >= 2:
-                next_p = (
-                    math.exp(lps[i + 1])
-                    if (i + 1 < len(lps) and pieces[i + 1] and not SENT_END_RE.match(pieces[i + 1]) and lps[i + 1] > -60.0)
-                    else (next_probability if i + 1 == len(lps) else 0.0)
-                )
-                after_cl = eff_piece[m_cl.end() :]
-                has_after_in_same_tok = bool(after_cl)
-                if not has_after_in_same_tok and (next_p < clause_drop_bar or p_tok < self.ext_bar):
-                    before_cl = eff_piece[: m_cl.start()]
-                    if before_cl:
-                        acc_pieces.append(before_cl)
+            # Straddling BPE token across `memory_backed_len`: keep backed prefix; test unbacked suffix! (T5)
+            if straddling:
+                cut = memory_backed_len - acc_chars
+                backed_part = eff_piece[:cut]
+                unbacked_start_global = ctx_offset + acc_chars + cut
+                unbacked_end_global = ctx_offset + acc_chars + piece_len
+                if _unbacked_violation(initial_chars + memory_backed_len, p_tok, next_cum, prev_p, prev_is_clause):
+                    if backed_part:
+                        acc_pieces.append(backed_part)
                         acc_lps.append(lp)
-                        acc_chars += len(before_cl)
+                        acc_chars += len(backed_part)
+                    was_cut = True
                     break
+                cl_g = _find_clause_delim(full_ctx, unbacked_start_global, unbacked_end_global)
+                if cl_g is not None:
+                    rel_cl = cl_g - (ctx_offset + acc_chars)
+                    after_cl = eff_piece[rel_cl + 1 :]
+                    next_p = (
+                        math.exp(lps[i + 1])
+                        if (i + 1 < len(eff_pieces) and eff_pieces[i + 1] and lps[i + 1] > -60.0)
+                        else (next_probability if i + 1 == len(lps) else 0.0)
+                    )
+                    if (
+                        (after_cl and dyn and (p_tok < clause_drop_bar or next_cum < self.ext_cum_mid))
+                        or (not after_cl and (next_p < clause_drop_bar or p_tok < self.ext_bar))
+                    ):
+                        keep_part = eff_piece[:rel_cl]
+                        if keep_part:
+                            acc_pieces.append(keep_part)
+                            acc_lps.append(lp)
+                            acc_chars += len(keep_part)
+                        was_cut = True
+                        break
+                p_tail_cum = next_cum
+                acc_pieces.append(eff_piece)
+                acc_lps.append(lp)
+                acc_chars += piece_len
+                prev_p = p_tok
+                if had_end:
+                    break
+                continue
+
+            # The composing head and rollout form one suggestion, including a 1 + 1 split.
+            if eff_len >= 2 and not fully_backed:
+                if _unbacked_violation(eff_len, p_tok, next_cum, prev_p, prev_is_clause):
+                    was_cut = True
+                    break
+            p_tail_cum = next_cum
+
+            # Enforce context-aware clause boundary gate for pure delimiter AND intra-token combos (e.g. "，把", "，但").
+            if not fully_backed:
+                p_start_g = ctx_offset + acc_chars
+                p_end_g = p_start_g + piece_len
+                cl_g = _find_clause_delim(full_ctx, p_start_g, p_end_g)
+                if cl_g is not None:
+                    rel_cl = cl_g - p_start_g
+                    # Enforce full clause gate whenever we already have >= 2 chars (including composing `best_head`).
+                    # Post-commit 0-char onset gating belongs to `scores["combined"] >= threshold`.
+                    if (eff_len + rel_cl) >= 2:
+                        next_p = (
+                            math.exp(lps[i + 1])
+                            if (i + 1 < len(eff_pieces) and eff_pieces[i + 1] and lps[i + 1] > -60.0)
+                            else (next_probability if i + 1 == len(lps) else 0.0)
+                        )
+                        after_cl = eff_piece[rel_cl + 1 :]
+                        if after_cl and dyn:
+                            if p_tok < clause_drop_bar or (eff_len >= 2 and p_tail_cum < self.ext_cum_mid):
+                                before_cl = eff_piece[:rel_cl]
+                                if before_cl:
+                                    acc_pieces.append(before_cl)
+                                    acc_lps.append(lp)
+                                    acc_chars += len(before_cl)
+                                was_cut = True
+                                break
+                        elif not after_cl and (next_p < clause_drop_bar or p_tok < self.ext_bar):
+                            before_cl = eff_piece[:rel_cl]
+                            if before_cl:
+                                acc_pieces.append(before_cl)
+                                acc_lps.append(lp)
+                                acc_chars += len(before_cl)
+                            was_cut = True
+                            break
 
             acc_pieces.append(eff_piece)
             acc_lps.append(lp)
-            acc_chars += len(eff_piece)
+            acc_chars += piece_len
+            prev_p = p_tok
 
-            if m_end is not None:
+            if had_end:
                 break
+
+        if was_cut and check_boundary and dyn:
+            safe = self._safe_phrase_prefix(
+                full_text, acc_chars, prefix=line_prefix, suffix=suffix, initial_chars=initial_chars
+            )
+            if len(safe) < acc_chars:
+                self._slice_pieces_to_len(acc_pieces, acc_lps, len(safe))
+        elif was_cut and check_boundary:
+            self._tidy_truncated_boundary(acc_pieces, acc_lps, prefix=line_prefix, suffix=suffix)
 
         pred = em.truncate_prediction("".join(acc_pieces))
         if not pred and raw:
-            # Never erase an entire valid <2-char start if first token passed sentence end check
             return "", [], []
         return pred, acc_lps, acc_pieces
 
+    def _get_phrase_vocab(self) -> Collection[str]:
+        if self._phrase_vocab is None:
+            self._phrase_vocab = cw.load_vocab()
+        return self._phrase_vocab
+
+    def _safe_phrase_prefix(
+        self, full_text: str, limit: int, *, prefix: str = "", suffix: str = "", initial_chars: int = 0
+    ) -> str:
+        """Retreat to a word boundary in the original proposal, never past the confidence cut."""
+        if not full_text or limit <= 0:
+            return ""
+        line_suf = suffix.split("\r", 1)[0].split("\n", 1)[0]
+        if limit < len(full_text):
+            left, right = full_text[limit - 1], full_text[limit]
+            if _HAN_CHAR.fullmatch(left) and _HAN_CHAR.fullmatch(right):
+                vocab = self._get_phrase_vocab()
+                # Segment the composing head together with its continuation.
+                # In 整理 + 好会议资料, 好 finishes 整理好 even if 好会议 is
+                # also a dictionary entry. Coordinates stay relative to the gap.
+                head = prefix[-initial_chars:] if initial_chars > 0 else ""
+                start = -len(head)
+                for word in cw.segment_words(head + full_text, vocab):
+                    end = start + len(word)
+                    if end > limit:
+                        if start == limit or line_suf.startswith(full_text[limit:end]):
+                            break
+                        # Prefer a complete decomposition, e.g. 明天 / 下午,
+                        # even if 明天下 also has its own dictionary entry.
+                        parts = [i for i in range(2, len(word)) if word[:i] in vocab]
+                        splits = [i for i in parts if word[i:] in vocab]
+                        if not parts and start > 0 and word[1:] in vocab:
+                            # A standalone modifier before an intact word, e.g. 再 / 提交.
+                            parts = [1]
+                        limit = max((start + i for i in (splits or parts) if start + i <= limit), default=start)
+                        if limit <= 0:
+                            return ""
+                        break
+                    start = end
+            elif left.isascii() and right.isascii():
+                # A shared stem such as "Client.s" is not a complete file name.
+                for match in _IDENTIFIER.finditer(full_text):
+                    if match.start() < limit < match.end():
+                        if not line_suf.startswith(full_text[limit:match.end()]):
+                            limit = match.start()
+                        break
+        pieces = [full_text[:limit].rstrip()]
+        self._tidy_truncated_boundary(pieces, [], prefix=prefix, suffix=line_suf)
+        return "".join(pieces).rstrip()
+
+    @staticmethod
+    def _slice_pieces_to_len(acc_pieces: list[str], acc_lps: list[float], target_len: int) -> None:
+        if target_len <= 0:
+            acc_pieces.clear()
+            acc_lps.clear()
+            return
+        cur = 0
+        for idx, pc in enumerate(acc_pieces):
+            if cur + len(pc) >= target_len:
+                take = target_len - cur
+                acc_pieces[idx] = pc[:take]
+                del acc_pieces[idx + 1 :]
+                del acc_lps[idx + 1 :]
+                return
+            cur += len(pc)
+
+    @staticmethod
+    def _tidy_truncated_boundary(
+        acc_pieces: list[str],
+        acc_lps: list[float],
+        *,
+        prefix: str = "",
+        suffix: str = "",
+    ) -> None:
+        """Remove unclosed pairs and dangling separators while keeping token scores aligned."""
+        line_prefix = prefix.rsplit("\n", 1)[-1].rsplit("\r", 1)[-1] if prefix else ""
+        line_suf = suffix.split("\r", 1)[0].split("\n", 1)[0] if suffix else ""
+        joined = "".join(acc_pieces)
+        if not joined:
+            return
+
+        if _PAIRED_TOKEN.search(joined):
+            joined = joined[:_balanced_prefix_length(line_prefix, joined, line_suf)].rstrip()
+
+        # Drop dangling separators even in a short result such as 好，.
+        while joined and _is_clause_delim_at(line_prefix + joined + line_suf, len(line_prefix) + len(joined) - 1):
+            joined = joined[:-1].rstrip()
+        CompletionDecoder._slice_pieces_to_len(acc_pieces, acc_lps, len(joined))
+
     @staticmethod
     def _strip_trailing_clause_delim(acc_pieces: list[str], acc_lps: list[float]) -> None:
-        if not acc_pieces:
-            return
-        total_before = sum(len(x) for x in acc_pieces)
-        if total_before <= 2:
-            return
-        last = acc_pieces[-1]
-        stripped = CLAUSE_RE.sub("", last[-1:])
-        if stripped != last[-1:]:
-            new_last = last[:-1]
-            if new_last:
-                acc_pieces[-1] = new_last
-            elif len(acc_pieces) > 1:
-                acc_pieces.pop()
-                acc_lps.pop()
+        CompletionDecoder._tidy_truncated_boundary(acc_pieces, acc_lps)
 
     # ---------------------------------------------------------------- scoring & reranking
+
+    _CONSENSUS_RATIO = 0.90
+    # A recent-history overlap bonus can separate equally frequent choices
+    # even when the user hasn't supplied any new text to resolve the fork.
+    _MEMORY_CONSENSUS_RATIO = 0.85
+    _STANDALONE_MEMORY_MIN = 0.38
+
+    def _identifier_boundary(self, winner: _RolledCandidate) -> str:
+        """Keep an unsupported technical name intact before a speculative Chinese clause."""
+        text = winner.pred
+        if winner.from_extra or winner.mem_conf or len(winner.pieces) < 2:
+            return text
+        name = _IDENTIFIER.match(text)
+        if not name or name.end() < 2 or not re.search("[A-Za-z]", name[0]):
+            return text
+        tail = text[name.end():].lstrip()
+        if not tail or not _HAN_CHAR.match(tail):
+            return text
+        # Do not split a token spanning the language boundary. The probability
+        # of the first Han token must clear the ordinary long-phrase bar.
+        boundary = len(text) - len(tail)
+        offset = 0
+        for piece, lp in zip(winner.pieces, winner.lps):
+            if offset + len(piece) > boundary:
+                if offset >= name.end() and math.exp(lp) < self.ext_long_bar:
+                    return name[0]
+                break
+            offset += len(piece)
+        return text
+
+    def _shared_phrase(
+        self, winner: _RolledCandidate, rivals: set[str], prefix: str, suffix: str, initial_chars: int
+    ) -> str:
+        limit = min(em.lcp(winner.pred, text) for text in rivals)
+        # A safe cut in one continuation can be inside a word in another.
+        # Recheck after each rollback, including overlap with a FIM suffix.
+        proposals = rivals | {winner.pred}
+        while limit >= 2:
+            safe = min(
+                len(self._safe_phrase_prefix(
+                    text, limit, prefix=prefix, suffix=suffix, initial_chars=initial_chars
+                ))
+                for text in proposals
+            )
+            safe = len(trim_suffix_overlap(winner.pred[:safe], suffix))
+            if safe == limit:
+                break
+            limit = safe
+        text = winner.pred[:limit]
+        if len(text.lstrip(" ，,、：:")) >= 2:
+            return text
+        # A shared single character can finish an existing word. Never
+        # return a comma by itself at the start of the next prediction.
+        if _HAN_CHAR.fullmatch(text):
+            if suffix and winner.healed_chars and text == winner.pred:
+                return text
+            if 0 < initial_chars <= len(prefix) and prefix[-initial_chars:] + text in self._get_phrase_vocab():
+                return text
+        return ""
+
+    def _select_phrase(
+        self,
+        rolled: list[_RolledCandidate],
+        rerank_bonus_fn: Callable[[str], float] | None,
+        extra_candidates: list[tuple[str, float]] | None,
+        *,
+        prefix: str,
+        suffix: str = "",
+        initial_chars: int = 0,
+        skipped_starts: tuple[str, ...] = (),
+    ) -> tuple[_RolledCandidate, int]:
+        """Rank once, then restrict a close contest to a shared, safe phrase."""
+        best_by_pred: dict[str, _RolledCandidate] = {}
+        for rc in rolled:
+            if not rc.pred:
+                continue
+            if rerank_bonus_fn is not None:
+                rc.rerank_bonus = _clamp01(float(rerank_bonus_fn(rc.pred)))
+            boost = 0.0 if rc.from_extra else 0.35 * rc.mem_conf
+            rc.rank_score = self._candidate_llm_log_score(rc) + self.ngram_weight * rc.rerank_bonus + boost
+            prev = best_by_pred.get(rc.pred)
+            if prev is None or rc.rank_score > prev.rank_score:
+                best_by_pred[rc.pred] = rc
+
+        if not best_by_pred:
+            return rolled[0], 0
+        winner = max(best_by_pred.values(), key=lambda c: c.rank_score)
+        if self.ext_bar <= 0 or not self.dynamic_truncation or not _HAN_CHAR.search(winner.pred):
+            return winner, len(best_by_pred)
+
+        # Use a relative margin on each source's own scale. The model prompt
+        # contains the retrieved examples, so a high model score for one copy
+        # cannot resolve a tie between distinct historical continuations.
+        rank_floor = winner.rank_score + math.log(self._CONSENSUS_RATIO)
+        rivals = {
+            rc.pred for rc in best_by_pred.values()
+            if rc is not winner and rc.rank_score >= rank_floor
+        }
+        if extra_candidates and len(extra_candidates) > 1:
+            memories: dict[str, float] = {}
+            for t, c in extra_candidates:
+                if t and _clamp01(c) >= self._STANDALONE_MEMORY_MIN:
+                    proposal = trim_suffix_overlap(em.truncate_prediction(t), suffix)
+                    if proposal:
+                        memories[proposal] = max(_clamp01(c), memories.get(proposal, 0.0))
+            if len(memories) > 1:
+                floor = self._MEMORY_CONSENSUS_RATIO * max(memories.values())
+                tied = {t for t, c in memories.items() if c >= floor}
+                if len(tied) > 1 and any(t[0] == winner.pred[0] for t in tied):
+                    rivals.update(tied)
+
+        # Fast dominance can skip a nearly tied second token on absolute
+        # probability alone. Use its known text only when it proves divergence.
+        # A shorter spelling of the same start is not contrary evidence.
+        if not winner.from_extra and winner.mem_conf < self._STANDALONE_MEMORY_MIN:
+            for start in skipped_starts:
+                if not winner.pred.startswith(start) and not start.startswith(winner.pred):
+                    rivals.add(start)
+
+        text = winner.pred
+        if rivals:
+            text = self._shared_phrase(winner, rivals, prefix, suffix, initial_chars)
+        elif not suffix and not initial_chars:
+            text = self._identifier_boundary(winner)
+        if text != winner.pred:
+            winner.pred = text
+            self._slice_pieces_to_len(winner.pieces, winner.lps, len(text))
+            # A rejected branch must not boost the confidence of a shared
+            # opening. Only ordinary probability cuts keep the second-token
+            # calibration from the uncut sentence.
+            winner.sent_lps = winner.lps.copy()
+            winner.sent_pieces = winner.pieces.copy()
+            if rerank_bonus_fn is not None and text:
+                winner.rerank_bonus = _clamp01(float(rerank_bonus_fn(text)))
+        return winner, len(best_by_pred)
 
     def _candidate_llm_log_score(self, cand: _RolledCandidate) -> float:
         eval_lps = cand.sent_lps if cand.sent_lps else cand.lps
@@ -1377,6 +1889,11 @@ class CompletionDecoder:
             else:
                 core = _clamp01(0.75 * (cand.mem_conf ** 1.4) + 0.25 * core)
 
+        # Tail-coherence safeguard: gently dampen when surviving tail drags overall coherence far below head.
+        if len(cand.lps) >= 3 and gm2 > 0.0 and gm_all < 0.55 * gm2:
+            tail_ratio = gm_all / (0.55 * gm2)
+            core = _clamp01(core * (0.85 + 0.15 * tail_ratio))
+
         # 1-char predictions cannot reach 2-char savings on >=2-char targets; dampen below high display gates
         if len(cand.pred) < 2:
             core *= 0.20
@@ -1439,6 +1956,8 @@ class CompletionDecoder:
         cache_prompt: bool,
         strip_tail: str = "",
         healed_chars: int = 0,
+        prefix: str = "",
+        initial_chars: int = 0,
     ) -> tuple[_RolledCandidate | None, list[_Step1Cand], float, bool]:
         """Run one FIM completion (with optional left-boundary `strip_tail` healing).
 
@@ -1464,7 +1983,6 @@ class CompletionDecoder:
         raw_content = str(resp.get("content", "") or "")
         cps = resp.get("completion_probabilities", []) or []
 
-        suf_lstrip = line_suffix.lstrip()
         stop_set = {"<|fim_pad|>", "<|endoftext|>", "<|im_end|>", "<|file_sep|>"}
         fim_close_prob = 0.0
 
@@ -1485,12 +2003,7 @@ class CompletionDecoder:
                 else:
                     p_val = _clamp01(float(tp.get("prob", 0.0)))
                 if not strip_tail and p_val > 0.0:
-                    if (not tok) or (tok in stop_set) or (
-                        suf_lstrip and (
-                            suf_lstrip.startswith(tok)
-                            or (len(suf_lstrip) >= 2 and tok.startswith(suf_lstrip[:2]))
-                        )
-                    ):
+                    if not tok or tok in stop_set or direct_suffix_overlap(tok, line_suffix):
                         fim_close_prob += p_val
                 if not tok:
                     continue
@@ -1573,19 +2086,33 @@ class CompletionDecoder:
         ext_pieces = sent_pieces
         ext_lps = sent_lps
         if self.ext_bar > 0.0 and sent_pieces and len(sent_pieces) == len(sent_lps):
-            ext_pred, ext_lps, ext_pieces = self._apply_truncation(clean_raw, sent_pieces, sent_lps)
+            ext_pred, ext_lps, ext_pieces = self._apply_truncation(
+                clean_raw, sent_pieces, sent_lps, prefix=prefix, suffix=line_suffix, initial_chars=initial_chars
+            )
 
         trimmed_pred = trim_suffix_overlap(ext_pred, line_suffix)
-        beam_bridged = bool(ext_pred and trimmed_pred != ext_pred)
-        if beam_bridged and (ext_lps or sent_lps):
-            # Score raw pre-trim beam to capture FIM gap-closure confidence (even when trimmed to "").
+        matched = direct_suffix_overlap(ext_pred[len(trimmed_pred):], line_suffix)
+        beam_bridged = matched > 0
+        if trimmed_pred and trimmed_pred != ext_pred and self.ext_bar > 0.0 and self.dynamic_truncation:
+            tp_pieces = [trimmed_pred]
+            tp_lps = [ext_lps[0]] if ext_lps else []
+            self._tidy_truncated_boundary(tp_pieces, tp_lps, prefix=prefix, suffix=line_suffix)
+            clean = "".join(tp_pieces)
+            beam_bridged = beam_bridged and clean == trimmed_pred
+            trimmed_pred = clean
+        if beam_bridged and not trimmed_pred and (ext_lps or sent_lps):
+            # Only a direct overlap supports stopping at the current cursor.
+            # A beam that first inserts text can close only that specific gap.
+            close_lps = (ext_lps or sent_lps).copy()
+            close_pieces = (ext_pieces or sent_pieces).copy()
+            self._slice_pieces_to_len(close_pieces, close_lps, matched)
             raw_rc = _RolledCandidate(
-                pred=ext_pred,
+                pred=ext_pred[:matched],
                 raw=raw_content,
-                lps=ext_lps if ext_lps else sent_lps,
-                pieces=ext_pieces if ext_pieces else sent_pieces,
-                sent_lps=sent_lps if sent_lps else ext_lps,
-                sent_pieces=sent_pieces if sent_pieces else ext_pieces,
+                lps=close_lps,
+                pieces=close_pieces,
+                sent_lps=close_lps,
+                sent_pieces=close_pieces,
                 healed_chars=healed_chars,
             )
             raw_comb = self._compute_scores(raw_rc)["combined"]
@@ -1635,6 +2162,7 @@ class CompletionDecoder:
         cache_prompt: bool = True,
         t0: float = 0.0,
         prefix: str = "",
+        initial_chars: int = 0,
     ) -> dict:
         """Mid-sentence Fill-in-the-Middle decoding with left-boundary healing & overlap trimming."""
         fim_n_predict = min(self.n_predict, 8)
@@ -1643,7 +2171,7 @@ class CompletionDecoder:
         rolled: list[_RolledCandidate] = []
         step1_pool: list[_Step1Cand] = []
         fim_close_prob = 0.0
-        bridged_suffix = False
+        bridged_gap: str | None = None
 
         # 1. Primary unhealed FIM completion
         try:
@@ -1654,10 +2182,15 @@ class CompletionDecoder:
                 fim_n_predict=fim_n_predict,
                 fim_stop=fim_stop,
                 cache_prompt=cache_prompt,
+                prefix=prefix,
+                initial_chars=initial_chars,
             )
             step1_pool.extend(s1)
             fim_close_prob = max(fim_close_prob, cp)
-            bridged_suffix = bridged_suffix or bs
+            if bs:
+                # Capture before memory expansion, reranking and consensus can
+                # change the insertion. An empty gap is itself valid evidence.
+                bridged_gap = rc.pred if rc is not None else ""
             if rc is not None:
                 rolled.append(rc)
         except Exception as exc:
@@ -1780,6 +2313,40 @@ class CompletionDecoder:
                 for rc in rolled:
                     if rc.pred and em.lcp(rc.pred, mem_pred) >= need_agree:
                         rc.mem_conf = max(rc.mem_conf, mem_conf)
+                        # Unlock longer L1-backed prefix when dynamic truncation cut it short.
+                        if (
+                            self.ext_bar > 0.0
+                            and mem_conf >= 0.45
+                            and not rc.from_extra
+                            and rc.sent_pieces
+                            and len(rc.sent_pieces) == len(rc.sent_lps)
+                        ):
+                            full_sent = "".join(rc.sent_pieces)
+                            agree_len = em.lcp(full_sent, mem_pred)
+                            if agree_len > len(rc.pred):
+                                new_ext, new_lps, new_pieces = self._apply_truncation(
+                                    rc.raw,
+                                    rc.sent_pieces,
+                                    rc.sent_lps,
+                                    memory_backed_len=agree_len,
+                                    prefix=prefix,
+                                    suffix=line_suffix,
+                                    initial_chars=initial_chars,
+                                )
+                                new_pred = trim_suffix_overlap(new_ext, line_suffix)
+                                if new_pred and len(new_pred) > len(rc.pred):
+                                    kept_p, kept_l = [], []
+                                    acc = 0
+                                    for pc, lp in zip(new_pieces, new_lps):
+                                        if acc >= len(new_pred):
+                                            break
+                                        take = min(len(pc), len(new_pred) - acc)
+                                        kept_p.append(pc[:take])
+                                        kept_l.append(lp)
+                                        acc += take
+                                    rc.pred = new_pred
+                                    rc.pieces = kept_p or [new_pred]
+                                    rc.lps = kept_l or ([rc.sent_lps[0]] if rc.sent_lps else rc.lps)
                         if rc.pred == mem_pred:
                             agreed = True
                 if agreed:
@@ -1788,7 +2355,7 @@ class CompletionDecoder:
                 for sc in step1_pool:
                     if sc.suffix and (mem_pred.startswith(sc.suffix) or sc.suffix.startswith(mem_pred)):
                         llm_p1 = max(llm_p1, sc.p_cal)
-                if mem_conf < 0.38 and rolled:
+                if mem_conf < self._STANDALONE_MEMORY_MIN and rolled:
                     continue
                 eff_p = _clamp01(0.75 * (mem_conf ** 1.4) + 0.25 * llm_p1)
                 lp_mem = _safe_log(eff_p)
@@ -1817,36 +2384,28 @@ class CompletionDecoder:
                     "gm_all": 0.0,
                     "combined": 0.0,
                     "fim_close_prob": round(float(fim_close_prob), 4),
-                    "bridged_suffix": bool(bridged_suffix),
+                    "bridged_suffix": bridged_gap == "",
                 },
                 "wall_ms": (time.perf_counter() - t0) * 1000.0,
             }
 
-        best_by_pred: dict[str, _RolledCandidate] = {}
-        for rc in rolled:
-            if rerank_bonus_fn is not None and rc.pred:
-                rc.rerank_bonus = _clamp01(float(rerank_bonus_fn(rc.pred)))
-            llm_s = self._candidate_llm_log_score(rc)
-            mem_boost = 0.35 * rc.mem_conf if (rc.mem_conf > 0.0 and not rc.from_extra) else 0.0
-            rc.rank_score = llm_s + self.ngram_weight * rc.rerank_bonus + mem_boost
-            prev = best_by_pred.get(rc.pred)
-            if prev is None or rc.rank_score > prev.rank_score:
-                best_by_pred[rc.pred] = rc
-
-        winner = max(best_by_pred.values(), key=lambda rc: rc.rank_score)
+        winner, n_candidates = self._select_phrase(
+            rolled, rerank_bonus_fn, extra_candidates, prefix=prefix, suffix=line_suffix,
+            initial_chars=initial_chars,
+        )
         scores = self._compute_scores(winner)
         if winner.healed_chars > 0 and len(winner.pred) == 1 and scores["p_first"] >= 0.50:
             # Completing a mid-word split right before existing suffix text is high-precision
             # even when the missing remainder is a single character (e.g. "配置文|" -> "件").
             scores["combined"] = _clamp01(scores["combined"] * 3.0)
         scores["fim_close_prob"] = round(float(fim_close_prob), 4)
-        scores["bridged_suffix"] = bool(bridged_suffix)
+        scores["bridged_suffix"] = bridged_gap == winner.pred
         return {
             "pred": winner.pred,
             "raw": winner.raw,
             "lps": winner.lps,
             "healed_chars": winner.healed_chars,
-            "n_candidates": len(best_by_pred),
+            "n_candidates": n_candidates,
             "scores": scores,
             "wall_ms": (time.perf_counter() - t0) * 1000.0,
         }
@@ -1859,6 +2418,7 @@ class CompletionDecoder:
         extra_candidates: list[tuple[str, float]] | None = None,
         cache_prompt: bool = True,
         suffix: str = "",
+        initial_chars: int = 0,
     ) -> dict:
         t0 = time.perf_counter()
 
@@ -1873,13 +2433,16 @@ class CompletionDecoder:
                 cache_prompt=cache_prompt,
                 t0=t0,
                 prefix=prefix,
+                initial_chars=initial_chars,
             )
 
         backups = self._find_heal_backups(prompt, prefix)
 
         # Fast path: single greedy call when no healing backup applies, beam_width == 1, and no extra_candidates
         if not backups and self.beam_width == 1 and not extra_candidates and self.early_exit_prob <= 0.05:
-            cand = self._rollout_single_greedy(prompt, cache_prompt=cache_prompt)
+            cand = self._rollout_single_greedy(
+                prompt, cache_prompt=cache_prompt, prefix=prefix, initial_chars=initial_chars
+            )
             if rerank_bonus_fn is not None and cand.pred:
                 cand.rerank_bonus = _clamp01(float(rerank_bonus_fn(cand.pred)))
             scores = self._compute_scores(cand)
@@ -1919,6 +2482,7 @@ class CompletionDecoder:
 
         # Select up to beam_width branches, pruning branches too unlikely to overtake rank-0
         selected_step1: list[_Step1Cand] = []
+        skipped_starts: tuple[str, ...] = ()
         if viable_step1 and best_p1 >= self.early_exit_prob:
             # Optional fast dominance short-circuit for interactive daemon latency:
             # when branch 1 already dominates (p1 >= dominance_prob or p1 >= dominance_ratio * p2),
@@ -1935,6 +2499,11 @@ class CompletionDecoder:
             )
             if dominated:
                 selected_step1.append(viable_step1[0])
+                if p2 >= self._CONSENSUS_RATIO * best_p1:
+                    skipped_starts = tuple(
+                        em.truncate_prediction(sc.suffix) for sc in viable_step1[1:]
+                        if sc.p_cal >= self._CONSENSUS_RATIO * best_p1
+                    )
             else:
                 min_ratio = 0.14 * math.exp(-max(0.0, self.ngram_weight - 0.25) * 2.0)
                 min_abs = max(0.02, self.early_exit_prob)
@@ -1949,7 +2518,14 @@ class CompletionDecoder:
                         selected_step1.append(sc)
 
         rolled: list[_RolledCandidate] = [
-            self._rollout_branch(prompt, sc, cache_prompt=cache_prompt)
+            self._rollout_branch(
+                prompt,
+                sc,
+                cache_prompt=cache_prompt,
+                allow_staged=(not has_extra),
+                prefix=prefix,
+                initial_chars=initial_chars,
+            )
             for sc in selected_step1
         ]
 
@@ -1966,6 +2542,29 @@ class CompletionDecoder:
                 for rc in rolled:
                     if rc.pred and em.lcp(rc.pred, mem_pred) >= need_agree:
                         rc.mem_conf = max(rc.mem_conf, mem_conf)
+                        # Unlock longer L1-backed prefix when dynamic truncation cut it short.
+                        if (
+                            self.ext_bar > 0.0
+                            and mem_conf >= 0.45
+                            and not rc.from_extra
+                            and rc.sent_pieces
+                            and len(rc.sent_pieces) == len(rc.sent_lps)
+                        ):
+                            full_sent = "".join(rc.sent_pieces)
+                            agree_len = em.lcp(full_sent, mem_pred)
+                            if agree_len > len(rc.pred):
+                                new_pred, new_lps, new_pieces = self._apply_truncation(
+                                    rc.raw,
+                                    rc.sent_pieces,
+                                    rc.sent_lps,
+                                    memory_backed_len=agree_len,
+                                    prefix=prefix,
+                                    initial_chars=initial_chars,
+                                )
+                                if new_pred and len(new_pred) > len(rc.pred):
+                                    rc.pred = new_pred
+                                    rc.lps = new_lps
+                                    rc.pieces = new_pieces
                         if rc.pred == mem_pred:
                             agreed = True
                 if agreed:
@@ -1977,7 +2576,7 @@ class CompletionDecoder:
                         llm_p1_support = max(llm_p1_support, sc.p_cal)
                 # Only inject standalone extra_candidate if confidence >= 0.38 (high-precision repeat regime)
                 # or if LLM has zero viable candidates
-                if mem_conf < 0.38 and rolled:
+                if mem_conf < self._STANDALONE_MEMORY_MIN and rolled:
                     continue
                 eff_p = _clamp01(0.72 * (mem_conf ** 1.6) + 0.35 * llm_p1_support)
                 lp_mem = _safe_log(eff_p)
@@ -2007,21 +2606,10 @@ class CompletionDecoder:
                 "wall_ms": wall_ms,
             }
 
-        # Deduplicate by pred (keeping highest LLM + memory candidate) and compute rerank score
-        best_by_pred: dict[str, _RolledCandidate] = {}
-        for rc in rolled:
-            if rerank_bonus_fn is not None and rc.pred:
-                rc.rerank_bonus = _clamp01(float(rerank_bonus_fn(rc.pred)))
-            llm_s = self._candidate_llm_log_score(rc)
-            mem_boost = 0.35 * rc.mem_conf if (rc.mem_conf > 0.0 and not rc.from_extra) else 0.0
-            rc.rank_score = llm_s + self.ngram_weight * rc.rerank_bonus + mem_boost
-            prev = best_by_pred.get(rc.pred)
-            if prev is None or rc.rank_score > prev.rank_score:
-                best_by_pred[rc.pred] = rc
-
-        non_empty = [rc for k, rc in best_by_pred.items() if k != ""]
-        pool = non_empty if non_empty else list(best_by_pred.values())
-        winner = max(pool, key=lambda rc: rc.rank_score)
+        winner, n_candidates = self._select_phrase(
+            rolled, rerank_bonus_fn, extra_candidates, prefix=prefix,
+            initial_chars=initial_chars, skipped_starts=skipped_starts,
+        )
         scores = self._compute_scores(winner)
         wall_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -2030,7 +2618,7 @@ class CompletionDecoder:
             "raw": winner.raw,
             "lps": winner.lps,
             "healed_chars": winner.healed_chars,
-            "n_candidates": len(non_empty),
+            "n_candidates": n_candidates,
             "scores": scores,
             "wall_ms": wall_ms,
         }

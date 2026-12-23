@@ -231,11 +231,16 @@ class InferenceTests(unittest.TestCase):
             return result, [c.args[0]["n_predict"] for c in send.call_args_list]
 
     def test_do_not_shorten_a_confident_phrase_or_a_rescuable_comma(self):
-        confident = [(c, .9) for c in "京市区，欢迎您"]
-        for text in (confident, [(c, .9) for c in "京市，欢迎您"]):
+        for phrase in ("京市区，欢迎您", "京市，欢迎您"):
+            text = [(c, .99) for c in phrase]
             result, calls = self.rollout(self.dec, text)
             self.assertEqual(calls, [3, 9])
-            self.assertEqual(result.pred, "北" + "".join(t for t, _ in text))
+            self.assertEqual(result.pred, "北" + phrase)
+        # The dynamic long-tail gate starts after seven characters. At the
+        # eighth, .90**6 < .65 even though each individual token clears .78.
+        for phrase, expected in (("京市区，欢迎您", "北京市区，欢迎"), ("京市，欢迎您", "北京市，欢迎您")):
+            result, calls = self.rollout(self.dec, [(c, .9) for c in phrase])
+            self.assertEqual((result.pred, calls), (expected, [3, 9]))
         result, calls = self.rollout(self.dec, [("京", .9), ("市", .05), ("区", .6), ("南", .8)])
         self.assertEqual((result.pred, calls), ("北京", [3]))
 

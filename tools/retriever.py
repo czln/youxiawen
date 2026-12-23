@@ -834,6 +834,13 @@ class PersonalMemory:
         if len(prefix) > 3:
             probes.append((prefix[-3:], 0.72))
 
+        # The existing length factor reaches full weight at five characters.
+        # Require two independent messages before discounting generic matches
+        # such as 整理好 shared by otherwise unrelated tasks.
+        raw_suffix = str(case.get("suffix", "") or "")
+        line_suf = raw_suffix.split("\r", 1)[0].split("\n", 1)[0].strip() if raw_suffix else ""
+        specific_tail = prefix[-5:] if len(prefix) >= 5 and not line_suf else ""
+        exact_messages: set[str] = set()
         cand_stats: dict[str, dict[str, float]] = {}
         total_weighted_occ = 0.0
         head2_counts: collections.Counter[str] = collections.Counter()
@@ -860,13 +867,20 @@ class PersonalMemory:
                     if pos == -1:
                         break
                     search_at = pos + 1
+                    end = pos + len(probe)
                     # Avoid double-counting positions already matched by full `prefix`.
-                    if pw < 1.0 and pos >= len(prefix) - 3:
-                        if st[pos - (len(prefix) - 3) : pos + 3] == prefix:
+                    if pw < 1.0:
+                        if st.endswith(prefix, 0, end):
                             continue
-                    raw_suf = st[pos + len(probe) :][:20].rstrip()
+                        # Keep longer near-matches and all genuine alternatives
+                        # for the decoder's normal disagreement check.
+                        if len(exact_messages) >= 2 and not st.endswith(specific_tail, 0, end):
+                            continue
+                    raw_suf = st[end : end + 20].rstrip()
                     if len(raw_suf.strip()) < 2:
                         continue
+                    if specific_tail and pw == 1.0 and sent.msg_id and len(exact_messages) < 2:
+                        exact_messages.add(sent.msg_id)
 
                     left_match = 0.0
                     if pos > 0 and in_msg:
@@ -981,8 +995,6 @@ class PersonalMemory:
 
         # Causal gap phrase memory: if a historical sentence contains `prefix[-2:] + <gap 1..12> + line_suffix[:2]`,
         # extract exact `<gap>` as a high-confidence mid-sentence insertion candidate.
-        raw_suffix = str(case.get("suffix", "") or "")
-        line_suf = raw_suffix.split("\r", 1)[0].split("\n", 1)[0].strip() if raw_suffix else ""
         if len(prefix) >= 2 and len(line_suf) >= 2:
             l_anchor = prefix[-2:]
             r_anchor = line_suf[:2]
