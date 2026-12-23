@@ -6,6 +6,23 @@ HINSTANCE module = nullptr;
 std::atomic<long> locks{0};
 
 namespace {
+// The bundled MinGW headers omit these two SDK category constants. TSF
+// filters TIPs by capability before it loads the DLL and calls ActivateEx.
+const GUID kCategories[] = {
+    GUID_TFCAT_TIP_KEYBOARD,
+    {0x364215d9, 0x75bc, 0x11d7, {0xa6,0xef,0x00,0x06,0x5b,0x84,0x43,0x5c}}, // GUID_TFCAT_TIPCAP_COMLESS
+    {0x13a016df, 0x560b, 0x46cd, {0x94,0x7a,0x4c,0x3a,0xf1,0xe0,0xe3,0x5d}}, // GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT
+};
+
+HRESULT unregisterCategories(ITfCategoryMgr* manager) {
+    HRESULT result = S_OK;
+    for (const auto& category : kCategories) {
+        auto hr = manager->UnregisterCategory(kProcessor, category, kProcessor);
+        if (FAILED(hr) && SUCCEEDED(result)) result = hr;
+    }
+    return result;
+}
+
 class Factory final : public IClassFactory, private ModuleLock {
 public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** result) override {
@@ -80,7 +97,7 @@ HRESULT configure(bool enable) {
     auto size = GetModuleFileNameW(module, path, DWORD(std::size(path)));
     if (!size || size >= std::size(path)) return E_FAIL;
     // WOW64 needs its own InprocServer32 entry. The native installer owns
-    // the shared language profile and category; register those only once.
+    // the shared language profile and categories; register those only once.
     if (sizeof(void*) == 4) return classEntry(path, enable);
     ComPtr<ITfInputProcessorProfileMgr> profiles;
     ComPtr<ITfCategoryMgr> categories;
@@ -93,19 +110,22 @@ HRESULT configure(bool enable) {
     if (!enable) {
         userLayout(false);
         auto profile = profiles->UnregisterProfile(kProcessor, kLanguage, kProfile, 0);
-        auto category = categories->UnregisterCategory(kProcessor, GUID_TFCAT_TIP_KEYBOARD, kProcessor);
+        auto category = unregisterCategories(categories.Get());
         auto result = classEntry(path, false);
         if (FAILED(result)) return result;
         return FAILED(profile) ? profile : category;
     }
     hr = classEntry(path, true);
     if (FAILED(hr)) return hr;
-    hr = categories->RegisterCategory(kProcessor, GUID_TFCAT_TIP_KEYBOARD, kProcessor);
+    for (const auto& category : kCategories) {
+        hr = categories->RegisterCategory(kProcessor, category, kProcessor);
+        if (FAILED(hr)) break;
+    }
     if (SUCCEEDED(hr))
         hr = profiles->RegisterProfile(kProcessor, kLanguage, kProfile, kName,
                                        ULONG(std::size(kName) - 1), path, size, 0, nullptr, 0, TRUE, 0);
     if (FAILED(hr)) {
-        categories->UnregisterCategory(kProcessor, GUID_TFCAT_TIP_KEYBOARD, kProcessor);
+        unregisterCategories(categories.Get());
         classEntry(path, false);
     } else {
         userLayout(true);

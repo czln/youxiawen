@@ -87,8 +87,7 @@ def exercise_engine(app, env, mode, disable=None, *, stress=False, cuda=False):
             for arch, dll in (("x64", "YouxiawenTIP.dll"), ("x86", "YouxiawenTIP32.dll")):
                 tools = OUT / arch / "bin"
                 print(f"{arch} · {mode}", flush=True)
-                if mode == "off":
-                    run(tools / "tsf_smoke.exe", app / dll, env=env)
+                run(tools / "tsf_smoke.exe", app / dll, env=env)
                 arg = "--pinyin" if mode == "off" else "--cuda" if cuda else "--ai"
                 run(tools / "input_smoke.exe", app, arg, env=env)
                 if stress:
