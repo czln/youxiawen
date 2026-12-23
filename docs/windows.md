@@ -48,6 +48,10 @@ CUDA 版将普通续写、前文重排、句中重排的上下文分别保留。
 
 同一拼音的顺序一旦显示就固定。迟到的灰字可以出现，数字对应的词不会跟着移动。继续输入、切换语言、翻页或手动移动高亮会作废旧请求。在等待期间继续敲字无需等模型返回。
 
+组字期间，只有整条建议符合展示条件，且去掉待上屏文字后的剩余部分也达到置信度门槛，才会缓存这段续写。否则上屏后会按已输入的文字查找结果或重新推理。
+
+灰字显示前会重新读取光标位置。编辑器换行、滚动或重新排版并通知输入法后，灰字会跟随光标移动。如果光标位置暂时不可用或被裁剪，灰字会先隐藏，位置恢复后再显示。只有看得到的灰字才能用 Tab 或 Shift + Tab 接受。
+
 ## 系统输入法注册
 
 打开同一安装器，选择 CPU 或 GPU 后点击「安装或更新」；只注册选择的版本。卸载使用「卸载」。切换后端可重新运行同一安装器，模型和词库保持在同一目录。仅供开发机测试。Windows 对第三方输入法有[签名及兼容性要求](https://learn.microsoft.com/windows/apps/design/input/input-method-editors)，未签名组件可能被系统拒绝。请勿降低系统安全策略。建议使用隔离测试机，准备另一个可切换的输入源。普通试打无需执行以下命令。
@@ -77,7 +81,7 @@ CUDA 版将普通续写、前文重排、句中重排的上下文分别保留。
 
 1. 在普通命令提示符下用 Win + 空格切到「有下文」。先按 Shift + /，确认「？」立即显示。再输入 `nihao`，确认有候选窗，按空格上屏「你好」。测试时无需按回车。
 2. 单按 Shift 切到英文，确认可以直输字母。再次单按 Shift 切回中文。按 Esc 可取消组字，空闲时 Tab 和 Ctrl 组合键交给终端。
-3. 控制台和 TSF 临时文本上下文只使用本地拼音，不提取前后文做 AI 重排或续写。此设置不影响普通文档里的 AI。终端程序可能不会向输入法标注密码提示，输入敏感信息前请切到英文直输。
+3. 控制台和无法识别的 TSF 临时文本上下文只使用本地拼音，不提取前后文做 AI 重排或续写。Chromium 和 Electron 的普通编辑框也会标记为临时文本，输入法会根据焦点窗口类和文本标记识别这些编辑框，保留重排和续写。密码、PIN 和隐私输入框仍受保护。终端程序可能不会向输入法标注密码提示，输入敏感信息前请切到英文直输。
 
 ## 从源码构建
 
@@ -108,12 +112,16 @@ python -X utf8 -B windows/tests/verify.py
 # 可选，先将上表模型文件放入 build/models
 python -X utf8 -B windows/tests/verify.py --stress --inference light standard
 python -X utf8 -B windows/tests/verify.py --cuda --stress --inference light standard
+# 在专用前台窗口验证灰字定位，运行期间请让测试窗口保持焦点
+python -X utf8 -B windows/tests/verify.py --layout --inference light
 # 使用标准模型，测量合成输入在 Windows 消息队列下的响应
 python -X utf8 -B windows/tests/benchmark.py --window-timer --edit --commit
 python -X utf8 -B windows/tests/benchmark.py --archive build/windows/cuda/Youxiawen-Windows-x64.zip --window-timer --edit --commit --out build/windows/latency-cuda.csv
 ```
 
 验证脚本使用临时目录和合成样例，不注册输入法。TSF 测试由专用宿主接收键盘事件，使用 Windows 的真实文档管理器、属性、范围和编辑锁，验证拼音、选区恢复、上屏、Shift 和密码控件保护。另用 Windows Terminal 的激活标志和临时文本上下文验证候选窗、组字、上屏和快捷键。默认测试不切换系统输入源。
+
+使用 `--inference` 时，脚本还会在同一个 TSF 文档中模拟 Chromium 编辑框和未识别的临时控件，比较相同拼音操作触发的文本读取，并验证隐私输入框不会读取文字。这项检查无需前台焦点。加上 `--layout` 后还会在前台验证灰字定位、延迟排版恢复和 Tab 接受。
 
 性能脚本默认写入 `build/windows/latency.csv`。每组 24 个合成样例，分别模拟无间隔连打、上屏后以 65 毫秒间隔打字、在已有文本中打字（`--edit`）、上屏后直接续写（`--commit`）。可加 `--long-context` 增加约 500 字前文，配合 `--single-line` 把换行换成空格。可用 `--cpu` 强制本轮使用 CPU，或 `--timer-only` 关闭消息唤醒。请检查每行的 backend，确认实际推理设备。
 

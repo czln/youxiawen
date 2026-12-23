@@ -339,7 +339,7 @@ struct Preview {
     }
 
     bool apply(Key key) {
-        if (!input.press(key)) {
+        if (!input.press(key, panel.ghostVisible())) {
             if (input.failed()) {
                 error = true;
                 message = L"输入引擎暂不可用，请确认已解压完整的安装包。";

@@ -1727,31 +1727,6 @@ class DaemonState:
         first_word = self._compute_composing_first_word(
             full_text, matched_head, finish_word=best_src in ("llm_stem", "l1_recent")
         )
-        # Warm only the remainder of the final phrase. Accepting it in full
-        # must re-evaluate the next phrase against the updated context.
-        warm_score = kept_cont_score if cont_text else max(kept_cont_score, p_head_norm)
-        warm_entries = {}
-        for accepted in dict.fromkeys((matched_head, eff_preview, first_word)):
-            if not accepted or not full_text.startswith(accepted) or len(accepted) >= len(full_text):
-                continue
-            warm_key = self._cache_key(
-                source, session, history, in_msg, eff_prefix + accepted, suffix=full_suffix, mem_version=mem_ver
-            )
-            warm_entries[warm_key] = {"text": full_text[len(accepted):], "score": warm_score}
-
-        if not self._cache_if_current(session_key, req_id, warm_entries):
-            return {
-                "show": False,
-                "text": "",
-                "first_word": "",
-                "replace_composing": True,
-                "matched_head": converted_prefix + matched_head,
-                "score": round(score, 4),
-                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                "req_id": req_id,
-                "stale": True,
-            }
-
         # Only show composing ghost when we actually predict beyond repeating Rime's single word,
         # OR when resolving an abbreviated/corrected phrase (>= 2 chars and differing from Rime's preview),
         # OR when mid-sentence FIM confirms `full_text` cleanly bridges the gap into `line_suffix`.
@@ -1765,6 +1740,32 @@ class DaemonState:
         )
         useful = (not weak_cont_suppressed) and (adds_beyond_head or resolves_abbrev or bridged_mid_sentence)
         show = bool(full_text) and useful and score >= threshold
+
+        # A hidden or low-confidence guess must not suppress a fresh prediction
+        # after commit or overwrite one already computed for the same prefix.
+        warm_score = kept_cont_score if cont_text else max(kept_cont_score, p_head_norm)
+        warm_entries = {}
+        if show and warm_score >= threshold:
+            for accepted in dict.fromkeys((matched_head, eff_preview, first_word)):
+                if not accepted or not full_text.startswith(accepted) or len(accepted) >= len(full_text):
+                    continue
+                warm_key = self._cache_key(
+                    source, session, history, in_msg, eff_prefix + accepted, suffix=full_suffix, mem_version=mem_ver
+                )
+                warm_entries[warm_key] = {"text": full_text[len(accepted):], "score": warm_score}
+
+        if not self._cache_if_current(session_key, req_id, warm_entries):
+            return {
+                "show": False,
+                "text": "",
+                "first_word": "",
+                "replace_composing": True,
+                "matched_head": converted_prefix + matched_head,
+                "score": round(score, 4),
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "req_id": req_id,
+                "stale": True,
+            }
 
         return {
             "show": show,

@@ -314,6 +314,46 @@ class AIDaemonUnitTests(unittest.TestCase):
             # Only req 1 and req 3 in s-stale + r_other + s-epoch + s-curl reached decoder
             self.assertEqual(len(dec.calls), 5)
 
+    def test_suppressed_composition_cannot_mask_post_commit_prediction(self):
+        for primed in (False, True):
+            with self.subTest(primed=primed), tempfile.TemporaryDirectory() as tmp:
+                decoder = FakeDecoder(pred="北京", score=0.35, step1_probs=[("是什么", 0.074), ("是", 0.01)])
+                state = self._make_state(Path(tmp), decoder, threshold=0.20)
+                state._pinyin = pd.PinyinMatcher({"是": ("shi",), "什": ("shen",), "么": ("me",)})
+                common = dict(app="Youxiawen", session="windows")
+                prefix = "中华人民共和国的首都"
+                if primed:
+                    first = state.predict(dict(common, prefix=prefix + "是", req_id=1))
+                    self.assertEqual(first["text"], "北京")
+                decoder.pred, decoder.score = "弱续写", 0.08
+                composing = dict(pinyin="shi", preview="是", candidates=["是", "时"])
+                preview = state.predict(dict(common, prefix=prefix, composing=composing, req_id=2))
+                self.assertFalse(preview["show"])
+                self.assertEqual(decoder.calls[-1]["prefix"], prefix + "是什么")
+                decoder.pred, decoder.score = "北京", 0.35
+                result = state.predict(dict(common, prefix=prefix + "是", req_id=3))
+                self.assertEqual((result["show"], result["text"]), (True, "北京"))
+                self.assertEqual(len(decoder.calls), 2)
+
+    def test_warming_requires_visible_composition_and_confident_tail(self):
+        # A confident head can lift a weak tail above the display threshold.
+        # A weak head can also hide a suggestion with a plausible tail.
+        for head, tail, visible in [(0.90, 0.18, True), (0.03, 0.22, False)]:
+            with self.subTest(head=head, tail=tail), tempfile.TemporaryDirectory() as tmp:
+                decoder = FakeDecoder(pred="别处", score=tail, step1_probs=[("是", head)])
+                state = self._make_state(Path(tmp), decoder, threshold=0.20)
+                state._pinyin = pd.PinyinMatcher({"是": ("shi",)})
+                common = dict(app="Youxiawen", session="windows")
+                prefix = "中华人民共和国的首都"
+                composing = dict(pinyin="shi", preview="是", candidates=["是", "时"])
+                preview = state.predict(dict(common, prefix=prefix, composing=composing, req_id=1))
+                self.assertEqual(preview["show"], visible)
+                self.assertEqual(decoder.calls[0]["prefix"], prefix + "是")
+                decoder.pred, decoder.score = "北京", 0.35
+                result = state.predict(dict(common, prefix=prefix + "是", req_id=2))
+                self.assertEqual((result["show"], result["text"]), (True, "北京"))
+                self.assertEqual(len(decoder.calls), 2)
+
     def test_composing_prediction_history_and_speculative_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             dec = FakeDecoder(

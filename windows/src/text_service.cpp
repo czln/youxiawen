@@ -28,6 +28,17 @@ bool passwordWindow(HWND window) {
     return false;
 }
 
+bool documentHost(HWND focus, DWORD flags) {
+    if (!(flags & TF_SS_TRANSITORY)) return true;
+    // Chromium marks even ordinary editable documents as transitory. Keep
+    // other transient stores (including shell compositions) local to Rime.
+    if (!(flags & TS_SS_NOHIDDENTEXT)) return false;
+    wchar_t name[64]{};
+    if (!GetClassNameW(focus, name, int(std::size(name)))) return false;
+    return !_wcsicmp(name, L"Chrome_WidgetWin_1") || !_wcsicmp(name, L"Chrome_WidgetWin_0") ||
+           !_wcsicmp(name, L"Chrome_RenderWidgetHostHWND");
+}
+
 bool available(ITfContext* context, TF_STATUS* status = nullptr) {
     TF_STATUS flags{};
     if (!status) status = &flags;
@@ -107,33 +118,49 @@ bool insert(ITfContext* context, TfEditCookie cookie, const std::wstring& text) 
     return true;
 }
 
-RECT caretAt(ITfContext* context, ITfRange* range, TfEditCookie cookie, HWND focus,
-             bool* provisional = nullptr) {
-    ComPtr<ITfContextView> view;
-    RECT rect{};
-    BOOL clipped = FALSE;
-    if (range && SUCCEEDED(context->GetActiveView(&view)) && view &&
-        SUCCEEDED(view->GetTextExt(cookie, range, &rect, &clipped)) &&
-        !clipped && rect.bottom > rect.top && rect.bottom - rect.top <= 512)
-        return rect;
-    if (provisional) *provisional = true;
-    GUITHREADINFO info{};
-    info.cbSize = sizeof(info);
-    if (GetGUIThreadInfo(GetCurrentThreadId(), &info) && info.hwndCaret &&
-        info.rcCaret.bottom > info.rcCaret.top) {
-        rect = info.rcCaret;
-        MapWindowPoints(info.hwndCaret, nullptr, reinterpret_cast<POINT*>(&rect), 2);
-        return rect;
+// Only use geometry from this edit session. A rendered editor may have
+// neither a current text layout nor a Win32 caret while it processes a commit.
+class CaretLayout {
+public:
+    CaretLayout(ITfContext* context, TfEditCookie cookie, HWND focus) : cookie_(cookie), focus_(focus) {
+        if (SUCCEEDED(context->GetActiveView(&view_)) && view_)
+            haveViewport_ = view_->GetScreenExt(&viewport_) == S_OK;
     }
-    // Some clients provide no layout while the first edit lock is held.
-    RECT bounds{};
-    GetWindowRect(focus, &bounds);
-    return {bounds.left + 4, bounds.top + 2, bounds.left + 5, bounds.top + 24};
-}
+    RECT at(ITfRange* range) const {
+        if (!range) return {};
+        RECT rect{};
+        BOOL clipped = FALSE;
+        if (view_ && view_->GetTextExt(cookie_, range, &rect, &clipped) == S_OK)
+            return !clipped && valid(rect) ? rect : RECT{};
+
+        GUITHREADINFO info{};
+        info.cbSize = sizeof(info);
+        if (!GetGUIThreadInfo(GetCurrentThreadId(), &info) || !info.hwndCaret ||
+            (info.hwndCaret != focus_ && !IsChild(focus_, info.hwndCaret))) return {};
+        rect = info.rcCaret;
+        SetLastError(ERROR_SUCCESS);
+        if (!MapWindowPoints(info.hwndCaret, nullptr, reinterpret_cast<POINT*>(&rect), 2) &&
+            GetLastError() != ERROR_SUCCESS) return {};
+        return valid(rect) ? rect : RECT{};
+    }
+private:
+    bool valid(RECT r) const {
+        // A collapsed range can have zero width, including at a line edge.
+        return r.right >= r.left && r.bottom > r.top && LONGLONG(r.bottom) - r.top <= 512 &&
+               (!haveViewport_ || (!IsRectEmpty(&viewport_) && r.right >= viewport_.left &&
+                r.left <= viewport_.right && r.bottom > viewport_.top && r.top < viewport_.bottom));
+    }
+    ComPtr<ITfContextView> view_;
+    TfEditCookie cookie_;
+    HWND focus_;
+    RECT viewport_{};
+    bool haveViewport_ = false;
+};
 
 class Service final : public ITfTextInputProcessorEx, public ITfKeyEventSink,
                       public ITfThreadMgrEventSink, public ITfThreadFocusSink,
-                      public ITfTextEditSink, public ITfCompositionSink, private ModuleLock {
+                      public ITfTextEditSink, public ITfTextLayoutSink,
+                      public ITfCompositionSink, private ModuleLock {
 public:
     Service() : input_(moduleFolder(module)) {
         panel_.choose = [this](Key key) {
@@ -151,6 +178,7 @@ public:
         else if (id == __uuidof(ITfThreadMgrEventSink)) *result = static_cast<ITfThreadMgrEventSink*>(this);
         else if (id == __uuidof(ITfThreadFocusSink)) *result = static_cast<ITfThreadFocusSink*>(this);
         else if (id == __uuidof(ITfTextEditSink)) *result = static_cast<ITfTextEditSink*>(this);
+        else if (id == kTextLayoutSink) *result = static_cast<ITfTextLayoutSink*>(this);
         else if (id == __uuidof(ITfCompositionSink)) *result = static_cast<ITfCompositionSink*>(this);
         else return E_NOINTERFACE;
         AddRef();
@@ -255,6 +283,21 @@ public:
         return S_OK;
     }
 
+    HRESULT STDMETHODCALLTYPE OnLayoutChange(ITfContext* ctx, TfLayoutCode code, ITfContextView*) override {
+        if (!enabled_ || !timer_ || ctx != context_.Get() || !input_.visible()) return S_OK;
+        if (code == TF_LC_DESTROY) {
+            layoutRetries_ = 0;
+            caret_ = end_ = {};
+            panel_.hide();
+        } else if (layoutRetries_ != kLayoutAttempts) {
+            // Notifications can arrive inside the host's lock. Coalesce them
+            // and read the active view on the next message-loop tick.
+            layoutRetries_ = kLayoutAttempts;
+            SetTimer(timer_, 1, 10, nullptr);
+        }
+        return S_OK;
+    }
+
     HRESULT STDMETHODCALLTYPE OnTestKeyDown(ITfContext* ctx, WPARAM vk, LPARAM l, BOOL* eaten) override {
         if (!eaten) return E_POINTER;
         *eaten = FALSE;
@@ -267,7 +310,7 @@ public:
             return S_OK;
         }
         shift_ = false;
-        *eaten = input_.wants(key);
+        *eaten = input_.wants(key, panel_.ghostVisible());
         if (!*eaten) clear();
         return S_OK;
     }
@@ -305,11 +348,13 @@ public:
 
 private:
     class Edit;
+    static constexpr int kLayoutAttempts = 5;
     HRESULT processKey(ITfContext*, Key, BOOL*);
     void refreshLayout();
     void clear(bool external = false) {
         shift_ = false;
-        layoutPending_ = false;
+        layoutRetries_ = 0;
+        caret_ = end_ = {};
         if (timer_) KillTimer(timer_, 1);
         panel_.hide();
         input_.cancel();
@@ -319,7 +364,8 @@ private:
         clear();
         auto source = query<ITfSource>(context_.Get());
         if (source && editCookie_ != TF_INVALID_COOKIE) source->UnadviseSink(editCookie_);
-        editCookie_ = TF_INVALID_COOKIE;
+        if (source && layoutCookie_ != TF_INVALID_COOKIE) source->UnadviseSink(layoutCookie_);
+        editCookie_ = layoutCookie_ = TF_INVALID_COOKIE;
         context_.Reset();
         focus_ = nullptr;
     }
@@ -329,8 +375,10 @@ private:
         focus_ = GetFocus();
         context_ = ctx;
         auto source = query<ITfSource>(ctx);
-        if (source) source->AdviseSink(__uuidof(ITfTextEditSink),
-                                       static_cast<ITfTextEditSink*>(this), &editCookie_);
+        if (source) {
+            source->AdviseSink(__uuidof(ITfTextEditSink), static_cast<ITfTextEditSink*>(this), &editCookie_);
+            source->AdviseSink(kTextLayoutSink, static_cast<ITfTextLayoutSink*>(this), &layoutCookie_);
+        }
     }
     bool edit(ITfContext* ctx, TfEditCookie cookie, Key key) {
         auto selected = selection(ctx, cookie);
@@ -346,10 +394,10 @@ private:
             clear();
             input_.toggleEnglish();
             auto current = selection(ctx, cookie);
-            panel_.mode(focus_, caretAt(ctx, current.Get(), cookie, focus_), input_.english());
+            panel_.mode(focus_, CaretLayout(ctx, cookie, focus_).at(current.Get()), input_.english());
             return true;
         }
-        if (!input_.press(key)) {
+        if (!input_.press(key, panel_.ghostVisible())) {
             composition_.cancel(ctx, cookie);
             clear();
             return false;
@@ -357,8 +405,8 @@ private:
         auto text = input_.commit();
         // A terminal only owns the current composition. Don't read command
         // context, send it to the model, or compete with shell completion.
-        bool predict = !console_ && !(status.dwStaticFlags & TF_SS_TRANSITORY) &&
-                       input_.wantsContext() && editCookie_ != TF_INVALID_COOKIE && timer_;
+        bool predict = !console_ && input_.wantsContext() && editCookie_ != TF_INVALID_COOKIE && timer_ &&
+                       documentHost(focus_, status.dwStaticFlags);
         auto target = composition_.active() ? composition_.range() : selected;
         if (!target) { clear(); return false; }
         std::wstring prefix, suffix;
@@ -386,31 +434,36 @@ private:
         if (!enabled_ || ctx != context_.Get() || focus_ != GetFocus()) { clear(); return true; }
         if (predict) input_.suggest(prefix + text, suffix, timer_);
         if (!state.composing() && composition_.active()) composition_.cancel(ctx, cookie);
-        layoutPending_ = false;
-        if (input_.visible() || input_.pending()) locate(ctx, cookie, &layoutPending_);
+        // The caret returned during a write can still be the pre-commit one.
+        // Show candidates immediately, but locate completions after the lock.
+        caret_ = end_ = {};
+        layoutRetries_ = input_.visible() ? kLayoutAttempts : 0;
+        if (state.composing()) locate(ctx, cookie, selected.Get());
         display();
         return true;
     }
-    void locate(ITfContext* ctx, TfEditCookie cookie, bool* provisional) {
+    void locate(ITfContext* ctx, TfEditCookie cookie, ITfRange* selected) {
+        CaretLayout layout(ctx, cookie, focus_);
         auto span = composition_.range();
         if (span) {
             ComPtr<ITfRange> end;
-            span->Clone(&end);
-            span->Collapse(cookie, TF_ANCHOR_START);
-            if (end) end->Collapse(cookie, TF_ANCHOR_END);
-            caret_ = caretAt(ctx, span.Get(), cookie, focus_, provisional);
-            end_ = caretAt(ctx, end.Get(), cookie, focus_, provisional);
-        } else {
-            auto selected = selection(ctx, cookie);
-            end_ = caret_ = caretAt(ctx, selected.Get(), cookie, focus_, provisional);
+            if (SUCCEEDED(span->Clone(&end)) && end && SUCCEEDED(end->Collapse(cookie, TF_ANCHOR_END)))
+                end_ = layout.at(end.Get());
+            if (SUCCEEDED(span->Collapse(cookie, TF_ANCHOR_START))) caret_ = layout.at(span.Get());
+        } else if (!composition_.active()) {
+            end_ = caret_ = layout.at(selected);
         }
+        if (caret_.bottom > caret_.top && end_.bottom > end_.top) layoutRetries_ = 0;
+        else if (caret_.bottom <= caret_.top) caret_ = end_;
     }
     void display() {
         panel_.update(focus_, caret_, input_.state(), end_, !composition_.active(), midLine_);
         if (timer_) {
-            if (input_.pending() || input_.visible())
-                SetTimer(timer_, 1, layoutPending_ ? 10 : input_.pending() ? input_.pollDelay() : 100, nullptr);
-            else KillTimer(timer_, 1);
+            if (input_.pending() || input_.visible()) {
+                int delay = input_.pending() ? input_.pollDelay() : 100;
+                if (layoutRetries_) delay = std::min(delay, 10 << (kLayoutAttempts - layoutRetries_));
+                SetTimer(timer_, 1, delay, nullptr);
+            } else KillTimer(timer_, 1);
         }
     }
     static LRESULT CALLBACK timerProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
@@ -424,11 +477,18 @@ private:
             return 0;
         }
         try {
-            auto retry = std::exchange(self->layoutPending_, false);
-            if (retry) self->refreshLayout();
-            if (self->input_.poll() || retry) {
-                if (self->composition_.active() && !self->input_.state().composing()) self->clear();
-                else self->display();
+            const bool changed = self->input_.poll();
+            if (changed && *self->input_.state().ghost) self->layoutRetries_ = kLayoutAttempts;
+            if (changed || self->layoutRetries_) {
+                if (self->composition_.active() && !self->input_.state().composing()) {
+                    self->clear();
+                } else {
+                    if (self->layoutRetries_ && self->input_.visible()) {
+                        --self->layoutRetries_;
+                        self->refreshLayout();
+                    }
+                    self->display();
+                }
             }
             if (!self->input_.pending() && !self->input_.visible()) KillTimer(hwnd, 1);
         } catch (...) { self->clear(); }
@@ -440,7 +500,9 @@ private:
     ComPtr<ITfContext> context_;
     TfClientId client_ = 0;
     DWORD documentCookie_ = TF_INVALID_COOKIE, focusCookie_ = TF_INVALID_COOKIE, editCookie_ = TF_INVALID_COOKIE;
-    bool enabled_ = false, shift_ = false, ownEdit_ = false, midLine_ = false, layoutPending_ = false;
+    DWORD layoutCookie_ = TF_INVALID_COOKIE;
+    int layoutRetries_ = 0;
+    bool enabled_ = false, shift_ = false, ownEdit_ = false, midLine_ = false;
     bool console_ = false;
     HWND timer_ = nullptr, focus_ = nullptr;
     RECT caret_{}, end_{};
@@ -472,8 +534,11 @@ public:
             if (layoutOnly_) {
                 if (ctx_ == owner_->context_ && owner_->focus_ == GetFocus()) {
                     auto caret = selection(ctx_.Get(), cookie);
-                    if (caret && canInspectComposition(ctx_.Get(), cookie, caret.Get()))
-                        owner_->locate(ctx_.Get(), cookie, nullptr);
+                    if (caret) {
+                        if (canInspectComposition(ctx_.Get(), cookie, caret.Get()))
+                            owner_->locate(ctx_.Get(), cookie, caret.Get());
+                        else owner_->clear();
+                    }
                 }
             } else handled = owner_->edit(ctx_.Get(), cookie, key_);
             return S_OK;
@@ -489,8 +554,8 @@ private:
 };
 
 void Service::refreshLayout() {
-    // Editors can return TS_E_NOLAYOUT until the write lock is released.
-    // Retry once on the next message-loop tick without rewriting any text.
+    // A denied read lock must never reuse geometry from a previous edit.
+    caret_ = end_ = {};
     auto ctx = context_;
     if (!ctx) return;
     auto session = new (std::nothrow) Edit(this, ctx.Get());
@@ -505,7 +570,8 @@ void Service::refreshLayout() {
 HRESULT Service::processKey(ITfContext* ctx, Key key, BOOL* eaten) {
     if (!eaten) return E_POINTER;
     *eaten = FALSE;
-    if (!enabled_ || ownEdit_ || !available(ctx) || (!key.shiftKey() && !input_.wants(key))) {
+    if (!enabled_ || ownEdit_ || !available(ctx) ||
+        (!key.shiftKey() && !input_.wants(key, panel_.ghostVisible()))) {
         clear();
         return S_OK;
     }
