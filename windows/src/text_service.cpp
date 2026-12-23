@@ -96,7 +96,9 @@ std::wstring nearby(ITfRange* selection, TfEditCookie cookie, bool before) {
 bool insert(ITfContext* context, TfEditCookie cookie, const std::wstring& text) {
     auto target = query<ITfInsertAtSelection>(context);
     ComPtr<ITfRange> range;
-    if (!target || FAILED(target->InsertTextAtSelection(cookie, TF_IAS_NO_DEFAULT_COMPOSITION,
+    // Direct commits (e.g. punctuation) have no preedit composition. Let
+    // TSF create its default one so Terminal sees OnEndComposition now.
+    if (!target || FAILED(target->InsertTextAtSelection(cookie, 0,
             text.c_str(), LONG(text.size()), &range))) return false;
     if (range && SUCCEEDED(range->Collapse(cookie, TF_ANCHOR_END))) {
         TF_SELECTION caret{range.Get(), {TF_AE_NONE, FALSE}};

@@ -430,6 +430,19 @@ void exercise(HMODULE library, const fs::path& expected, bool ai) {
             if (eaten) success(keys->OnKeyDown(ctx.Get(), code, 0, &eaten), "Process key");
             return eaten != FALSE;
         };
+        auto shifted = [&](UINT code) {
+            BYTE state[256]{};
+            check(GetKeyboardState(state), "Get test keyboard state");
+            const auto prior = std::exchange(state[VK_SHIFT], BYTE(0x80));
+            check(SetKeyboardState(state) && key(VK_SHIFT), "Press Shift");
+            const bool handled = key(code);
+            state[VK_SHIFT] = prior;
+            check(SetKeyboardState(state), "Restore test keyboard state");
+            BOOL toggle = TRUE;
+            success(keys->OnTestKeyUp(ctx.Get(), VK_SHIFT, 0, &toggle), "Release Shift chord");
+            check(!toggle, "Shift punctuation toggled English");
+            return handled;
+        };
         check(!key(VK_TAB), "Plain Tab swallowed");
         for (auto c : std::string("NIHAO")) check(key(c), "Spelling rejected");
         check(store->text == L"开头ni hao结尾", "Inline pinyin missing");
@@ -484,6 +497,8 @@ void exercise(HMODULE library, const fs::path& expected, bool ai) {
         keys->OnSetFocus(FALSE);
         check(!key(VK_SPACE), "Composition survived focus loss");
         check(store->text == L"开头你好结尾", "Focus loss left stale pinyin");
+        check(shifted(VK_OEM_2) && store->text == L"开头你好？结尾" &&
+              store->range.acpStart == 5 && store->range.acpEnd == 5, "Editor punctuation or caret");
         success(tip->Deactivate(), "Deactivate");
         check(!host.keys, "Key sink not disconnected");
         constexpr DWORD terminal = TF_TMF_IMMERSIVEMODE | TF_TMF_CONSOLE |
@@ -507,7 +522,7 @@ void exercise(HMODULE library, const fs::path& expected, bool ai) {
         reads = store->reads;
         check(!key('N') && reads == store->reads, "Console accessed password input");
         store->scope = IS_DEFAULT;
-        check(key('N') && key('I') && key(VK_ESCAPE) && store->text == L"开头你好结尾",
+        check(key('N') && key('I') && key(VK_ESCAPE) && store->text == L"开头你好？结尾",
               "Console text-store cancellation");
         ComPtr<TerminalContext> console;
         console.Attach(new TerminalContext(store->hwnd));
@@ -522,6 +537,9 @@ void exercise(HMODULE library, const fs::path& expected, bool ai) {
         success(source->AdviseSink(__uuidof(ITfTextEditSink), static_cast<ITfTextEditSink*>(console.Get()),
                                    &editCookie), "Terminal text sink");
         success(document->Push(ctx.Get()), "Push terminal context");
+        check(shifted(VK_OEM_2) && console->text == L"？", "Question mark missing in TSF store");
+        check(console->completions == 1 && !console->composing && !popupVisible(store->hwnd, false),
+              "Question mark not flushed to terminal");
         check(!key(VK_TAB), "Console swallowed idle Tab");
         // Change only this test thread's keyboard state. Never inject a keystroke.
         BYTE state[256]{};
@@ -531,19 +549,25 @@ void exercise(HMODULE library, const fs::path& expected, bool ai) {
         bool shortcut = key('C');
         state[VK_CONTROL] = control;
         check(SetKeyboardState(state) && !shortcut, "Console swallowed Ctrl+C");
-        check(key('N') && key(VK_ESCAPE) && !console->composing && console->text.empty(), "Console Escape");
+        check(key('N') && key(VK_ESCAPE) && !console->composing && console->text == L"？", "Console Escape");
         shift(VK_LSHIFT);
-        check(!key('N'), "Console swallowed English");
+        check(!shifted(VK_OEM_2) && !key('N'), "Console swallowed English");
         shift(VK_RSHIFT);
         for (auto c : std::string("NIHAO")) check(key(c), "Console spelling rejected");
-        check(console->composing && console->text == L"ni hao", "Console inline spelling");
+        check(console->composing && console->text == L"？ni hao", "Console inline spelling");
         check(popupVisible(store->hwnd, false), "Console candidate window missing");
-        check(key(VK_SPACE) && !console->composing && console->text == L"你好", "Console commit");
+        check(key(VK_SPACE) && !console->composing && console->text == L"？你好", "Console commit");
+        const auto before = console->completions;
+        check(shifted(VK_OEM_2) && console->completions == before + 1 &&
+              shifted('1') && console->completions == before + 2 &&
+              key(VK_OEM_COMMA) && console->completions == before + 3 &&
+              key(VK_OEM_PERIOD) && console->completions == before + 4 &&
+              !console->composing && console->text == L"？你好？！，。", "Delayed or duplicate punctuation");
         check(!popupVisible(store->hwnd, false) && !key(VK_TAB), "Console menu or Tab after commit");
         success(tip->Deactivate(), "Console deactivation");
         success(source->UnadviseSink(editCookie), "Disconnect terminal edits");
         success(source->UnadviseSink(ownerCookie), "Disconnect terminal owner");
-        std::cout << "Windows Terminal transient context: candidate window, commit, Escape, Shift and Tab passed\n";
+        std::cout << "Windows Terminal: immediate punctuation, candidate window, commit, Escape, Shift and Tab passed\n";
         keys.Reset();
         tip.Reset();
         factory.Reset();

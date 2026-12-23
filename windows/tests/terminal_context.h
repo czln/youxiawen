@@ -22,6 +22,9 @@ public:
     static constexpr GUID ownerId{0xaa80e80c, 0x2021, 0x11d2, {0x93,0xe0,0x00,0x60,0xb0,0x67,0xb8,0x6e}};
     explicit TerminalContext(HWND hwnd) : hwnd_(hwnd) {}
     bool composing = false;
+    // Terminal schedules output from OnEndComposition. A raw change to the
+    // TSF store outside a composition won't reach the shell on its own.
+    unsigned completions = 0;
     std::wstring text;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
         *out = nullptr;
@@ -63,6 +66,7 @@ public:
     HRESULT STDMETHODCALLTYPE OnUpdateComposition(ITfCompositionView*, ITfRange*) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE OnEndComposition(ITfCompositionView*) override {
         composing = false;
+        ++completions;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnEndEdit(ITfContext* ctx, TfEditCookie cookie, ITfEditRecord*) override {
