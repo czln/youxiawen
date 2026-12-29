@@ -208,6 +208,7 @@ public:
             ((flags & TF_TMF_IMMERSIVEMODE) && !(flags & TF_TMF_CONSOLE)) ||
             !standardProcess()) return S_OK;
         console_ = (flags & TF_TMF_CONSOLE) != 0;
+        passShift_ = (flags & TF_TMF_COMLESS) && !console_;
         auto keys = query<ITfKeystrokeMgr>(manager);
         auto source = query<ITfSource>(manager);
         HRESULT hr = !keys || !source ? E_NOINTERFACE : source->AdviseSink(__uuidof(ITfThreadMgrEventSink),
@@ -305,6 +306,15 @@ public:
         if (context_ && (context_.Get() != ctx || focus_ != GetFocus())) detach();
         auto key = Key::current(vk);
         if (key.shiftKey()) {
+            // IMM hosts may not translate a consumed VK_PROCESSKEY release.
+            // Let both Shift messages pass; defer the edit until after testing.
+            if (passShift_ && timer_) {
+                if (!(l & (1L << 30))) {
+                    shift_ = !key.shortcut;
+                    shiftFocus_ = GetFocus();
+                }
+                return S_OK;
+            }
             if (!(l & (1L << 30))) shift_ = !key.shortcut;
             *eaten = shift_;
             return S_OK;
@@ -319,6 +329,7 @@ public:
         if (!eaten) return E_POINTER;
         auto key = Key::current(vk);
         if (key.shiftKey()) {
+            if (passShift_ && timer_) return OnTestKeyDown(ctx, vk, l, eaten);
             if (!(l & (1L << 30))) shift_ = enabled_ && !key.shortcut && available(ctx);
             *eaten = shift_;
             return S_OK;
@@ -329,6 +340,16 @@ public:
     HRESULT STDMETHODCALLTYPE OnTestKeyUp(ITfContext* ctx, WPARAM vk, LPARAM, BOOL* eaten) override {
         if (!eaten) return E_POINTER;
         auto key = Key::current(vk);
+        if (passShift_ && timer_) {
+            *eaten = FALSE;
+            // A repeated test of the same release must not post a second toggle.
+            if (!std::exchange(shift_, false) || !key.shiftKey() || key.shortcut ||
+                !enabled_ || ownEdit_ || !available(ctx) || shiftFocus_ != GetFocus()) return S_OK;
+            pendingFocus_ = shiftFocus_;
+            pendingShift_ = ctx;
+            if (!PostMessageW(timer_, kToggleShift, ++shiftSerial_, 0)) pendingShift_.Reset();
+            return S_OK;
+        }
         *eaten = enabled_ && shift_ && key.shiftKey() && !key.shortcut && available(ctx);
         return S_OK;
     }
@@ -351,7 +372,21 @@ private:
     static constexpr int kLayoutAttempts = 5;
     HRESULT processKey(ITfContext*, Key, BOOL*);
     void refreshLayout();
+    static constexpr UINT kToggleShift = WM_APP + 23;
+    void finishShift(WPARAM serial) {
+        if (serial != shiftSerial_ || !pendingShift_) return;
+        auto ctx = std::move(pendingShift_);
+        if (!enabled_ || ownEdit_ || !pendingFocus_ || pendingFocus_ != GetFocus() ||
+            GetForegroundWindow() != GetAncestor(pendingFocus_, GA_ROOT)) return;
+        ComPtr<ITfDocumentMgr> doc;
+        ComPtr<ITfContext> top;
+        if (!manager_ || FAILED(manager_->GetFocus(&doc)) || !doc ||
+            FAILED(doc->GetTop(&top)) || top.Get() != ctx.Get()) return;
+        BOOL handled = FALSE;
+        processKey(ctx.Get(), {VK_SHIFT}, &handled);
+    }
     void clear(bool external = false) {
+        pendingShift_.Reset();
         shift_ = false;
         layoutRetries_ = 0;
         caret_ = end_ = {};
@@ -468,6 +503,11 @@ private:
     }
     static LRESULT CALLBACK timerProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
         auto self = reinterpret_cast<Service*>(data);
+        if (msg == kToggleShift) {
+            ComPtr<Service> keep(self);
+            try { self->finishShift(w); } catch (...) { self->clear(); }
+            return 0;
+        }
         if ((msg != WM_TIMER || w != 1) && !self->input_.notification(msg, w))
             return DefSubclassProc(hwnd, msg, w, l);
         if (self->ownEdit_) return 0;
@@ -503,7 +543,10 @@ private:
     DWORD layoutCookie_ = TF_INVALID_COOKIE;
     int layoutRetries_ = 0;
     bool enabled_ = false, shift_ = false, ownEdit_ = false, midLine_ = false;
-    bool console_ = false;
+    bool console_ = false, passShift_ = false;
+    ComPtr<ITfContext> pendingShift_;
+    HWND shiftFocus_ = nullptr, pendingFocus_ = nullptr;
+    WPARAM shiftSerial_ = 0;
     HWND timer_ = nullptr, focus_ = nullptr;
     RECT caret_{}, end_{};
     Composition composition_;
