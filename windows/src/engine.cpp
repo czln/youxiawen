@@ -30,13 +30,7 @@ public:
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES, sizeof(Reply), sizeof(Request), 0, &security.attributes));
         if (!pipe_ || !event_) throw std::runtime_error("Cannot create input pipe");
-        io_.hEvent = event_.get();
-        if (!ConnectNamedPipe(pipe_.get(), &io_)) {
-            auto error = GetLastError();
-            if (error == ERROR_PIPE_CONNECTED) SetEvent(event_.get());
-            else if (error == ERROR_IO_PENDING) pending_ = true;
-            else throw std::runtime_error("Cannot accept connection");
-        }
+        pending_ = beginPipeAccept(pipe_.get(), event_.get(), io_);
     }
     ~Connection() {
         // A synchronous pipe failure can leave Internal at STATUS_PENDING
@@ -53,9 +47,9 @@ public:
 
     bool advance(RimeEngine& engine, AiQueue& ai) {
         // The server dispatches advance only after this event was signalled.
-        pending_ = false;
+        const bool wasPending = std::exchange(pending_, false);
         DWORD size = 0;
-        if (phase_ != Phase::connect && !GetOverlappedResult(pipe_.get(), &io_, &size, FALSE))
+        if ((wasPending || phase_ != Phase::connect) && !GetOverlappedResult(pipe_.get(), &io_, &size, FALSE))
             return false;
         io_ = {};
         io_.hEvent = event_.get();

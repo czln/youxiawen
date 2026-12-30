@@ -23,6 +23,31 @@ static void type(Input& input, std::string_view text) {
     }
 }
 
+// Force the create/connect race without relying on thread scheduling.
+static void disconnectBeforeAccept() {
+    const auto name = L"\\\\.\\pipe\\Youxiawen-accept-test-" + std::to_wstring(GetCurrentProcessId());
+    Handle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    Handle server(CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
+                                   FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE |
+                                   PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, sizeof(Reply), sizeof(Request), 0, nullptr));
+    require(server && event, "Cannot create test listener");
+    auto connect = [&] {
+        return Handle(CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                  OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
+    };
+    auto first = connect();
+    require(bool(first), "Cannot connect before accept");
+    first.reset();
+    OVERLAPPED io{};
+    require(beginPipeAccept(server.get(), event.get(), io), "Closed client left listener connected");
+    auto next = connect();
+    const bool ready = next && WaitForSingleObject(event.get(), 1000) == WAIT_OBJECT_0;
+    if (!ready) CancelIoEx(server.get(), &io);
+    DWORD ignored;
+    const bool connected = GetOverlappedResult(server.get(), &io, &ignored, TRUE);
+    require(ready && connected, "Listener did not recover after early close");
+}
+
 // Drop a client after sending a valid key, without waiting for its reply.
 // Keep the original connection open so restarting the engine cannot mask a hang.
 static void disconnectDuringReply(const fs::path& home, Channel& survivor) {
@@ -129,6 +154,7 @@ int wmain(int argc, wchar_t** argv) try {
     }
     if (std::wstring_view(argv[2]) == L"--stress") {
         require(greeting.ai == AiStatus::off, "Use an isolated offline profile for stress tests");
+        disconnectBeforeAccept();
         disconnectDuringReply(argv[1], probe);
         probe.close();
         stress(a, b);
