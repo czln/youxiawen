@@ -3,6 +3,7 @@
 // input sources. --registered tests TSF routing. --context-ai tests access
 // to surrounding text without a foreground window. --layout-ai additionally
 // requires a foreground test window. Both use an isolated local model.
+// --comless-shift exercises deferred Shift in a foreground window without a model.
 #include "tsf.h"
 #include "terminal_context.h"
 #include "panel.h"
@@ -520,7 +521,102 @@ void registeredKeys(ITfThreadMgrEx* manager, ITfDocumentMgr* document, Store* st
                  "Shift and password checks passed\n";
 }
 
-void exercise(HMODULE library, const fs::path& expected, bool ai, bool checkContext) {
+// An IMM host such as WezTerm may not translate a VK_PROCESSKEY release.
+// Only call the preflight methods, never OnKeyDown/OnKeyUp for Shift.
+void comlessShift(ITfKeyEventSink* keys, ITfContext* ctx, Store* store) {
+    auto testDown = [&](UINT vk) {
+        BOOL eaten = FALSE;
+        success(keys->OnTestKeyDown(ctx, vk, 1, &eaten), "COM-less test down");
+        return eaten != FALSE;
+    };
+    auto release = [&](UINT vk) {
+        BOOL eaten = TRUE;
+        success(keys->OnTestKeyUp(ctx, vk, 0xc0000001u, &eaten), "COM-less test up");
+        check(!eaten, "COM-less Shift release swallowed");
+    };
+    auto tap = [&](UINT vk) {
+        check(!testDown(vk), "COM-less Shift press swallowed");
+        release(vk);
+        release(vk); // Repeated preflight must not queue a second toggle.
+    };
+    auto expectChinese = [&](bool chinese) {
+        pump(store->hwnd);
+        check(GetForegroundWindow() == store->hwnd && GetFocus() == store->hwnd, "Shift test lost focus");
+        check(testDown('N') == chinese, "Unexpected mode after COM-less Shift");
+    };
+    expectChinese(true);
+    // Exercise the first attachment too, before the service owns a context.
+    tap(VK_LSHIFT);
+    tap(VK_RSHIFT);
+    pump(store->hwnd);
+    check(testDown('N'), "Lost queued Shift tap");
+    tap(VK_LSHIFT);
+    expectChinese(false);
+    tap(VK_RSHIFT);
+    expectChinese(true);
+    // Two taps restore Chinese, but the first must still cancel active pinyin.
+    const auto before = store->text;
+    BOOL eaten = FALSE;
+    success(keys->OnKeyDown(ctx, 'N', 1, &eaten), "Compose before COM-less Shift");
+    check(eaten && store->text != before, "Missing COM-less composition");
+    tap(VK_LSHIFT);
+    tap(VK_RSHIFT);
+    check(store->text != before, "Shift edited text during preflight");
+    expectChinese(true);
+    check(store->text == before, "Queued Shift did not cancel the composition");
+    // The first toggle can also run while the next Shift is still held.
+    tap(VK_LSHIFT);
+    check(!testDown(VK_RSHIFT), "Second Shift press swallowed");
+    pump(store->hwnd);
+    release(VK_RSHIFT);
+    pump(store->hwnd);
+    check(testDown('N'), "Lost queued Shift press");
+    // A batched letter must be routed using the mode after the tap.
+    tap(VK_SHIFT);
+    check(!testDown('N'), "Queued Shift swallowed the first English letter");
+    expectChinese(false);
+    tap(VK_SHIFT);
+    check(testDown('N'), "Queued Shift lost the first pinyin letter");
+    check(store->text == before, "Preflight wrote the first pinyin letter");
+    success(keys->OnKeyDown(ctx, 'N', 1, &eaten), "Dispatch first pinyin letter");
+    pump(store->hwnd);
+    check(eaten && store->text != before, "Late Shift cancelled the first pinyin letter");
+    check(testDown(VK_ESCAPE), "Missing COM-less Escape");
+    success(keys->OnKeyDown(ctx, VK_ESCAPE, 1, &eaten), "Cancel first pinyin letter");
+    check(eaten && store->text == before, "COM-less Escape did not restore text");
+    for (UINT vk : {UINT('A'), UINT(VK_OEM_2)}) {
+        BYTE state[256]{};
+        check(GetKeyboardState(state), "Read keyboard state");
+        auto prior = std::exchange(state[VK_SHIFT], BYTE(0x80));
+        check(SetKeyboardState(state), "Set Shift chord");
+        const bool consumed = testDown(VK_SHIFT);
+        testDown(vk);
+        state[VK_SHIFT] = prior;
+        check(SetKeyboardState(state), "Restore keyboard state");
+        check(!consumed, "COM-less chord swallowed");
+        release(VK_SHIFT);
+        expectChinese(true);
+    }
+    tap(VK_SHIFT);
+    keys->OnSetFocus(FALSE);
+    keys->OnSetFocus(TRUE);
+    expectChinese(true);
+    tap(VK_SHIFT);
+    keys->OnSetFocus(FALSE);
+    keys->OnSetFocus(TRUE);
+    tap(VK_SHIFT);
+    expectChinese(false);
+    tap(VK_SHIFT);
+    expectChinese(true);
+    store->scope = IS_PASSWORD;
+    tap(VK_SHIFT);
+    pump(store->hwnd);
+    store->scope = IS_DEFAULT;
+    expectChinese(true);
+    std::cout << "COM-less Shift: queued taps, composition, chords, focus loss and password passed\n";
+}
+
+void exercise(HMODULE library, const fs::path& expected, bool ai, bool checkContext, bool testShift) {
     const bool installed = !library;
     ComPtr<ITfThreadMgrEx> manager;
     success(CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER,
@@ -717,6 +813,20 @@ void exercise(HMODULE library, const fs::path& expected, bool ai, bool checkCont
         for (DWORD flags : {DWORD(TF_TMF_COMLESS), DWORD(TF_TMF_CONSOLE)}) {
             success(tip->ActivateEx(&host, processorId, flags), "Desktop TIP activation");
             check(bool(host.keys), "Desktop key sink missing");
+            if (testShift && flags == TF_TMF_COMLESS) {
+                SetWindowTextW(store->hwnd, L"Youxiawen Shift test");
+                SetWindowPos(store->hwnd, HWND_TOP, 160, 160, 300, 75, SWP_SHOWWINDOW);
+                SetForegroundWindow(store->hwnd);
+                SetFocus(store->hwnd);
+                const auto deadline = GetTickCount64() + 10000;
+                do {
+                    pump(store->hwnd);
+                    if (GetForegroundWindow() == store->hwnd && GetFocus() == store->hwnd) break;
+                } while (GetTickCount64() < deadline);
+                check(GetForegroundWindow() == store->hwnd && GetFocus() == store->hwnd, "Shift window inactive");
+                success(manager->SetFocus(document.Get()), "Focus Shift test document");
+                comlessShift(host.keys.Get(), ctx.Get(), store.Get());
+            }
             success(tip->Deactivate(), "Desktop TIP deactivation");
         }
         success(tip->ActivateEx(&host, processorId, terminal), "Windows Terminal activation");
@@ -869,14 +979,15 @@ int wmain(int argc, wchar_t** argv) try {
     bool ai = mode == L"--registered-ai" || mode == L"--layout-ai";
     bool installed = mode == L"--registered-ai" || mode == L"--registered";
     bool checkContext = mode == L"--context-ai" || mode == L"--layout-ai";
-    if (argc != 2 && !installed && !checkContext) return 2;
+    bool testShift = mode == L"--comless-shift";
+    if (argc != 2 && !installed && !checkContext && !testShift) return 2;
     placement();
     menuLayout();
     success(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED), "COM");
     auto library = installed ? nullptr : LoadLibraryExW(argv[1], nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     check(installed || library, "Load TIP");
-    exercise(library, argv[1], ai, checkContext);
+    exercise(library, argv[1], ai, checkContext, testShift);
     if (library) FreeLibrary(library);
     CoUninitialize();
     if (!installed) std::cout << "TSF edit lock, insertion, password, focus, COM and popup checks passed\n";

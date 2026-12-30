@@ -53,7 +53,13 @@ Key Key::current(WPARAM vk) {
             (GetKeyState(VK_CAPITAL) & 1) != 0};
 }
 
-bool Input::wants(Key key, bool ghostVisible) const {
+bool Input::wants(Key key, bool ghostVisible, unsigned pendingShifts) const {
+    if (pendingShifts) {
+        // Preflight cannot edit. Any tap cancels the current composition,
+        // and an odd number of taps also switches the input language.
+        const bool english = pendingShifts % 2 ? !english_ : english_;
+        return !english && symbol(key, false) != 0;
+    }
     if (english_ || key.shortcut) return false;
     if (key.candidate >= 0) return state_.hasCandidate(uint32_t(key.candidate));
     const bool suggestion = ghostVisible && *state_.ghost;

@@ -78,7 +78,7 @@ def verify_files(work, cuda):
     return app
 
 
-def exercise_engine(app, env, mode, disable=None, *, stress=False, cuda=False, layout=False):
+def exercise_engine(app, env, mode, disable=None, *, stress=False, cuda=False, layout=False, comless_shift=False):
     with subprocess.Popen([app / "YouxiawenEngine.exe"], env=env) as engine:
         try:
             # Make sure we are observing this specific instance's idle exit.
@@ -87,7 +87,11 @@ def exercise_engine(app, env, mode, disable=None, *, stress=False, cuda=False, l
             for arch, dll in (("x64", "YouxiawenTIP.dll"), ("x86", "YouxiawenTIP32.dll")):
                 tools = OUT / arch / "bin"
                 print(f"{arch} · {mode}", flush=True)
-                tsf_args = [] if mode == "off" else ["--layout-ai" if layout else "--context-ai"]
+                tsf_args = []
+                if mode != "off":
+                    tsf_args.append("--layout-ai" if layout else "--context-ai")
+                elif comless_shift:
+                    tsf_args.append("--comless-shift")
                 run(tools / "tsf_smoke.exe", app / dll, *tsf_args, env=env)
                 arg = "--pinyin" if mode == "off" else "--cuda" if cuda else "--ai"
                 run(tools / "input_smoke.exe", app, arg, env=env)
@@ -173,6 +177,7 @@ def exercise_ai(app, work, env, mode, cuda, expected_fallback=False, *, layout=F
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stress", action="store_true", help="分别在两种位数下循环离线组字、翻页和取消")
+    parser.add_argument("--comless-shift", action="store_true", help="在前台窗口验证 COM-less 宿主的 Shift 切换")
     parser.add_argument("--cuda", action="store_true", help="验收带 CUDA 的包，推理测试需可用的 NVIDIA 显卡")
     parser.add_argument("--inference", nargs="+", choices=["light", "standard"], default=[])
     parser.add_argument("--layout", action="store_true", help="在前台测试窗口验证灰字定位，需要 --inference")
@@ -194,7 +199,7 @@ def main():
         run("powershell.exe", "-NoProfile", "-NonInteractive", "-File", app / "Setup.ps1", "-VerifyOnly", env=env)
         run(OUT / "x64/bin/rime_smoke.exe", "test", app / "rime.dll", app / "Resources/Profile",
             work / "空白账户", env=env)
-        exercise_engine(app, env, "off", stress=args.stress)
+        exercise_engine(app, env, "off", stress=args.stress, comless_shift=args.comless_shift)
         require(not (work / "测试账户/Youxiawen/Models").exists(), "默认输入时不应准备模型")
         for mode in args.inference:
             exercise_ai(app, work, env, mode, args.cuda, args.expect_cpu_fallback, layout=args.layout)
