@@ -23,6 +23,28 @@ static void type(Input& input, std::string_view text) {
     }
 }
 
+// Drop a client after sending a valid key, without waiting for its reply.
+// Keep the original connection open so restarting the engine cannot mask a hang.
+static void disconnectDuringReply(const fs::path& home, Channel& survivor) {
+    Endpoint endpoint(home);
+    for (int i = 0; i < 8; ++i) {
+        // The survivor may receive its reply before the next listener is ready.
+        require(WaitNamedPipeW(endpoint.name.c_str(), 1000), "No listener after client disconnect");
+        Handle pipe(CreateFileW(endpoint.name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
+        require(pipe && endpoint.matches(pipe.get()), "Cannot open temporary input connection");
+        Request request;
+        request.action = Action::key;
+        request.key = 'n';
+        DWORD size = 0;
+        require(WriteFile(pipe.get(), &request, sizeof(request), &size, nullptr) && size == sizeof(request),
+                "Cannot send temporary key");
+        pipe.reset();
+        Reply reply;
+        require(survivor.send(Request{}, reply), "Engine stopped responding after client disconnect");
+    }
+}
+
 static void stress(Input& a, Input& b) {
     std::vector<double> first, resumed, continued;
     for (int i = 0; i < 100; ++i) {
@@ -105,12 +127,14 @@ int wmain(int argc, wchar_t** argv) try {
                   << (test && endpoint.matches(test.get())) << '\n';
         return 1;
     }
-    probe.close();
     if (std::wstring_view(argv[2]) == L"--stress") {
         require(greeting.ai == AiStatus::off, "Use an isolated offline profile for stress tests");
+        disconnectDuringReply(argv[1], probe);
+        probe.close();
         stress(a, b);
         return 0;
     }
+    probe.close();
     if (std::wstring_view(argv[2]) == L"--disable") {
         require(a.press({VK_OEM_COMMA}) && a.wantsContext(), "Model not enabled");
         a.suggest(L"中华人民共和国的首都是", L"");

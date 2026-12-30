@@ -34,19 +34,26 @@ public:
         if (!ConnectNamedPipe(pipe_.get(), &io_)) {
             auto error = GetLastError();
             if (error == ERROR_PIPE_CONNECTED) SetEvent(event_.get());
-            else if (error != ERROR_IO_PENDING) throw std::runtime_error("Cannot accept connection");
+            else if (error == ERROR_IO_PENDING) pending_ = true;
+            else throw std::runtime_error("Cannot accept connection");
         }
     }
     ~Connection() {
-        CancelIoEx(pipe_.get(), &io_);
-        DWORD ignored;
-        GetOverlappedResult(pipe_.get(), &io_, &ignored, TRUE);
+        // A synchronous pipe failure can leave Internal at STATUS_PENDING
+        // without ever queuing an operation or signalling the event.
+        if (pending_) {
+            CancelIoEx(pipe_.get(), &io_);
+            DWORD ignored;
+            GetOverlappedResult(pipe_.get(), &io_, &ignored, TRUE);
+        }
         if (id_) engine_->close(id_);
     }
     bool listening() const { return phase_ == Phase::connect; }
     HANDLE event() const { return event_.get(); }
 
     bool advance(RimeEngine& engine, AiQueue& ai) {
+        // The server dispatches advance only after this event was signalled.
+        pending_ = false;
         DWORD size = 0;
         if (phase_ != Phase::connect && !GetOverlappedResult(pipe_.get(), &io_, &size, FALSE))
             return false;
@@ -56,16 +63,19 @@ public:
         if (phase_ == Phase::read) {
             if (size != sizeof(Request) || !process(engine, ai)) return false;
             phase_ = Phase::write;
-            return WriteFile(pipe_.get(), &reply_, sizeof(reply_), nullptr, &io_) ||
-                   GetLastError() == ERROR_IO_PENDING;
+            return submitted(WriteFile(pipe_.get(), &reply_, sizeof(reply_), nullptr, &io_));
         }
         if (phase_ == Phase::write && size != sizeof(Reply)) return false;
         phase_ = Phase::read;
-        return ReadFile(pipe_.get(), &request_, sizeof(request_), nullptr, &io_) ||
-               GetLastError() == ERROR_IO_PENDING;
+        return submitted(ReadFile(pipe_.get(), &request_, sizeof(request_), nullptr, &io_));
     }
 
 private:
+    bool submitted(BOOL complete) {
+        pending_ = !complete && GetLastError() == ERROR_IO_PENDING;
+        return complete || pending_;
+    }
+
     bool process(RimeEngine& engine, AiQueue& ai) {
         const auto& r = request_;
         if (r.version != kProtocol || r.prefix[600] || r.suffix[300]) return false;
@@ -138,6 +148,7 @@ private:
     enum class Phase { connect, read, write } phase_ = Phase::connect;
     Handle pipe_, event_{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     OVERLAPPED io_{};
+    bool pending_ = false;
     RimeEngine* engine_ = nullptr;
     RimeSessionId id_ = 0;
     Request request_;
