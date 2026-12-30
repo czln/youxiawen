@@ -9,8 +9,7 @@ uint32_t symbol(Key key, bool composing) {
     if (key.shortcut) return 0;
     if (key.vk >= 'A' && key.vk <= 'Z') {
         if (key.caps) return 0;
-        if (key.shift) return composing ? key.vk : 0;
-        return key.vk + ('a' - 'A');
+        return key.shift ? key.vk : key.vk + ('a' - 'A');
     }
     if (key.vk >= '0' && key.vk <= '9') {
         if (key.shift) return uint32_t(")!@#$%^&*("[key.vk - '0']);

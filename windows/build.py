@@ -57,6 +57,9 @@ def public_data(work, app):
     ice = work / "rime-ice-2026.06.30"
     (ice / "default.custom.yaml").write_text(
         "patch:\n  schema_list:\n    - schema: rime_ice\n  menu/page_size: 9\n", encoding="utf-8")
+    copy(HERE / "src/capitalized_word.lua", ice / "lua/capitalized_word.lua")
+    (ice / "rime_ice.custom.yaml").write_text(
+        'patch:\n  "engine/translators/@before 0": "lua_translator@*capitalized_word"\n', encoding="utf-8")
     copy(SDK / "dist/lib/rime.dll", app / "rime.dll")
     run(BIN / "rime_smoke.exe", "deploy", app / "rime.dll", SDK / "share", ice)
     profile = app / "Resources/Profile"
