@@ -23,6 +23,28 @@ static void type(Input& input, std::string_view text) {
     }
 }
 
+static void capitalizedWords(Input& input) {
+    require(input.wants({'H', true}) && input.press({'H', true}) && input.commit().empty() &&
+            std::wstring_view(input.state().preedit) == L"H", "Shift+letter bypassed composition");
+    type(input, "ELLO");
+    require(input.press({VK_BACK}) && std::wstring_view(input.state().preedit) == L"Hell" &&
+            input.press({'O'}) && input.press({VK_RETURN}) && input.commit() == L"Hello", "Edit capitalized word");
+    require(input.press({'X', true}), "Capitalized word start");
+    type(input, "IAO");
+    require(input.press({'M', true}), "Uppercase inside word");
+    type(input, "ING");
+    require(input.press({VK_LEFT}) && input.press({VK_SPACE}) && input.commit() == L"XiaoMing" && !input.visible(),
+            "Space did not commit the whole mixed-case word");
+    for (auto select : {Key{'2'}, Key::pick(1), Key{VK_DOWN}}) {
+        require(input.press({'N', true}), "Start alternate spelling");
+        type(input, "VIDIA");
+        require(input.state().count >= 2 && std::wstring_view(input.state().candidates[0]) == L"Nvidia" &&
+                std::wstring_view(input.state().candidates[1]) == L"NVIDIA", "Lost alternate spelling");
+        require(input.press(select) && (select.vk != VK_DOWN || input.press({VK_SPACE})) &&
+                input.commit() == L"NVIDIA", "Cannot select alternate spelling");
+    }
+}
+
 // Force the create/connect race without relying on thread scheduling.
 static void disconnectBeforeAccept() {
     const auto name = L"\\\\.\\pipe\\Youxiawen-accept-test-" + std::to_wstring(GetCurrentProcessId());
@@ -178,6 +200,8 @@ int wmain(int argc, wchar_t** argv) try {
     }
     require(!a.wants({VK_TAB}) && !a.wants({VK_RETURN}) && !a.wants({'2'}), "Leaked shortcuts");
     require(!a.wants({'C', false, true}) && !a.wants({'A', false, false, true}), "Modifier handling");
+    require(!a.wants({'C', true, true}) && !a.wants({'A', true, false, true}), "Shift shortcut or Caps Lock");
+    capitalizedWords(a);
     type(a, "NIHAO");
     type(b, "SHI");
     require(b.state().count == 9 && a.state().count, "Missing candidates");
@@ -202,7 +226,7 @@ int wmain(int argc, wchar_t** argv) try {
     type(b, "NI");
     require(b.press({VK_ESCAPE}) && !b.visible(), "Cancel failed");
     b.toggleEnglish();
-    require(!b.wants({'X'}) && !b.wants({VK_OEM_COMMA}) && !b.wants({VK_SPACE}) &&
+    require(!b.wants({'X'}) && !b.wants({'X', true}) && !b.wants({VK_OEM_COMMA}) && !b.wants({VK_SPACE}) &&
             !b.wants({VK_TAB, true}), "English bypass failed");
     b.toggleEnglish();
     type(b, "N");
@@ -271,6 +295,11 @@ int wmain(int argc, wchar_t** argv) try {
         type(b, "A");
         require(!b.pending() && !b.poll() && !*b.state().ghost, "Stale result");
         b.cancel();
+        require(b.press({'Q', true}) && b.press({'T'}) && b.wantsContext(), "No mixed-case AI context");
+        b.suggest(L"我们用", L"开发");
+        waitForAI(b);
+        require(b.state().order[0] == 0 && b.press({VK_SPACE}) && b.commit() == L"Qt",
+                "AI changed the literal first candidate");
     } else {
         require(!a.wantsContext() && a.state().ai == AiStatus::off, "Default must be offline pinyin");
     }

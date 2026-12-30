@@ -590,10 +590,10 @@ void comlessShift(ITfKeyEventSink* keys, ITfContext* ctx, Store* store) {
         auto prior = std::exchange(state[VK_SHIFT], BYTE(0x80));
         check(SetKeyboardState(state), "Set Shift chord");
         const bool consumed = testDown(VK_SHIFT);
-        testDown(vk);
+        const bool handled = testDown(vk);
         state[VK_SHIFT] = prior;
         check(SetKeyboardState(state), "Restore keyboard state");
-        check(!consumed, "COM-less chord swallowed");
+        check(!consumed && handled, "COM-less Shift chord routed incorrectly");
         release(VK_SHIFT);
         expectChinese(true);
     }
@@ -698,10 +698,16 @@ void exercise(HMODULE library, const fs::path& expected, bool ai, bool checkCont
             check(SetKeyboardState(state), "Restore test keyboard state");
             BOOL toggle = TRUE;
             success(keys->OnTestKeyUp(ctx.Get(), VK_SHIFT, 0, &toggle), "Release Shift chord");
-            check(!toggle, "Shift punctuation toggled English");
+            check(!toggle, "Shift chord toggled English");
             return handled;
         };
         check(!key(VK_TAB), "Plain Tab swallowed");
+        check(shifted('H') && key('E') && key('L') && key('L') && key('O') &&
+              store->text == L"开头Hello结尾", "Capitalized word was not composed inline");
+        check(key(VK_LEFT) && key(VK_BACK) && store->text == L"开头Helo结尾" &&
+              store->range.acpStart == 5 && store->range.acpEnd == 5, "Inline edit lost suffix or caret");
+        check(key(VK_ESCAPE) && store->text == L"开头旧词结尾" &&
+              store->range.acpStart == 2 && store->range.acpEnd == 4, "Escape left a capital initial behind");
         for (auto c : std::string("NIHAO")) check(key(c), "Spelling rejected");
         check(store->text == L"开头ni hao结尾", "Inline pinyin missing");
         check(store->range.acpStart == 8 && store->range.acpEnd == 8, "Preedit caret not at end");
@@ -866,7 +872,7 @@ void exercise(HMODULE library, const fs::path& expected, bool ai, bool checkCont
         check(SetKeyboardState(state) && !shortcut, "Console swallowed Ctrl+C");
         check(key('N') && key(VK_ESCAPE) && !console->composing && console->text == L"？", "Console Escape");
         shift(VK_LSHIFT);
-        check(!shifted(VK_OEM_2) && !key('N'), "Console swallowed English");
+        check(!shifted(VK_OEM_2) && !shifted('H') && !key('N'), "Console swallowed English");
         shift(VK_RSHIFT);
         for (auto c : std::string("NIHAO")) check(key(c), "Console spelling rejected");
         check(console->composing && console->text == L"？ni hao", "Console inline spelling");
@@ -879,6 +885,11 @@ void exercise(HMODULE library, const fs::path& expected, bool ai, bool checkCont
               key(VK_OEM_PERIOD) && console->completions == before + 4 &&
               !console->composing && console->text == L"？你好？！，。", "Delayed or duplicate punctuation");
         check(!popupVisible(store->hwnd, false) && !key(VK_TAB), "Console menu or Tab after commit");
+        const auto completed = console->completions;
+        check(shifted('Q') && key('T') && console->composing && console->completions == completed &&
+              console->text == L"？你好？！，。Qt", "Console committed an uppercase initial early");
+        check(key(VK_SPACE) && !console->composing && console->completions == completed + 1 &&
+              console->text == L"？你好？！，。Qt", "Console split a capitalized word");
         success(tip->Deactivate(), "Console deactivation");
         success(source->UnadviseSink(editCookie), "Disconnect terminal edits");
         success(source->UnadviseSink(ownerCookie), "Disconnect terminal owner");

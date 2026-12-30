@@ -40,7 +40,7 @@ public:
             DWORD ignored;
             GetOverlappedResult(pipe_.get(), &io_, &ignored, TRUE);
         }
-        if (id_) engine_->close(id_);
+        if (session_) engine_->close(session_);
     }
     bool listening() const { return phase_ == Phase::connect; }
     HANDLE event() const { return event_.get(); }
@@ -89,7 +89,7 @@ private:
                     if (GetNamedPipeClientProcessId(pipe_.get(), &pid)) prediction_->clientPid = pid;
                 }
                 prediction_->result = reply_;
-                if (id_ && current_.composing()) prediction_->pinyin = engine.input(id_);
+                if (session_ && current_.composing()) prediction_->pinyin = engine.input(session_);
                 ai.submit(prediction_);
                 reply_.pending = 1;
                 reply_.ranking = prediction_->ranking;
@@ -119,12 +119,12 @@ private:
                    r.action == Action::selectAbsolute) {
             if (r.action == Action::selectAbsolute && !current_.hasCandidate(r.key)) return false;
             prediction_.reset();
-            if (!id_) {
+            if (!session_) {
                 engine_ = &engine;
-                id_ = engine.open();
-                if (!id_) return false;
+                session_ = engine.open();
+                if (!session_) return false;
             }
-            reply_ = engine.process(id_, r);
+            reply_ = engine.process(session_, r);
             current_ = reply_;
             std::fill(std::begin(current_.commit), std::end(current_.commit), 0);
             current_.handled = 0;
@@ -144,7 +144,7 @@ private:
     OVERLAPPED io_{};
     bool pending_ = false;
     RimeEngine* engine_ = nullptr;
-    RimeSessionId id_ = 0;
+    RimeEngine::Session session_;
     Request request_;
     Reply reply_, current_;
     std::shared_ptr<Prediction> prediction_;

@@ -2,6 +2,17 @@
 #include <stdexcept>
 
 namespace yxw {
+namespace {
+bool asciiLetter(uint32_t key) {
+    return (key >= 'A' && key <= 'Z') || (key >= 'a' && key <= 'z');
+}
+
+bool editsWord(uint32_t key) {
+    return asciiLetter(key) || key == 0xff08 || key == 0xffff ||  // Backspace, Delete
+           key == 0xff50 || key == 0xff51 || key == 0xff53 || key == 0xff57;  // Home, Left, Right, End
+}
+}  // namespace
+
 RimeEngine::RimeEngine(const std::filesystem::path& dll, const std::filesystem::path& shared,
                        const std::filesystem::path& user)
     : shared_(utf8(shared.wstring())), user_(utf8(user.wstring())) {
@@ -53,29 +64,46 @@ bool RimeEngine::deploy() {
     return api_->deploy();
 }
 
-RimeSessionId RimeEngine::open() {
+RimeEngine::Session RimeEngine::open() {
     auto id = api_->create_session();
-    if (!id) return 0;
+    if (!id) return {};
     char schema[128]{};
     if ((!api_->get_current_schema(id, schema, sizeof(schema)) ||
          std::string(schema) != "rime_ice") && !api_->select_schema(id, "rime_ice")) {
-        close(id);
-        return 0;
+        api_->destroy_session(id);
+        return {};
     }
     api_->set_option(id, "ascii_mode", False);
     api_->set_option(id, "_linear", True);
     api_->set_option(id, "soft_cursor", False);
-    return id;
+    return {id, std::nullopt};
 }
 
-std::string RimeEngine::input(RimeSessionId id) const {
-    const char* raw = api_->get_input(id);
+std::string RimeEngine::input(const Session& session) const {
+    const char* raw = api_->get_input(session.id);
     return raw ? raw : "";
 }
 
-Reply RimeEngine::process(RimeSessionId id, const Request& request) {
+// Rime translates only the prefix up to its caret. Keep the whole word
+// active for selection and paging, restoring the user's caret for edits.
+void RimeEngine::translateWholeWord(Session& session) {
+    const char* raw = api_->get_input(session.id);
+    if (!raw || *raw < 'A' || *raw > 'Z') return;
+    const std::string_view word(raw);
+    const auto caret = api_->get_caret_pos(session.id);
+    if (caret >= word.size() || !std::all_of(word.begin(), word.end(), asciiLetter)) return;
+    session.wordCaret = caret;
+    api_->set_caret_pos(session.id, word.size());
+}
+
+Reply RimeEngine::process(Session& session, const Request& request) {
+    const auto id = session.id;
     Reply out;
     bool turned = false;
+    const bool paging = request.action == Action::key && (request.key == 0xff55 || request.key == 0xff56);
+    const bool editing = request.action == Action::key && editsWord(request.key);
+    if (editing && session.wordCaret) api_->set_caret_pos(id, *session.wordCaret);
+    if (!paging) session.wordCaret.reset();
     switch (request.action) {
     case Action::clear:
         api_->clear_composition(id);
@@ -89,7 +117,7 @@ Reply RimeEngine::process(RimeSessionId id, const Request& request) {
         out.handled = api_->select_candidate(id, request.key);
         break;
     case Action::key:
-        if (request.key == 0xff55 || request.key == 0xff56) {
+        if (paging) {
             turned = api_->change_page(id, request.key == 0xff55);
             out.handled = 1;
         } else if (request.key == 0xff1b) {
@@ -97,6 +125,7 @@ Reply RimeEngine::process(RimeSessionId id, const Request& request) {
             out.handled = 1;
         } else {
             out.handled = api_->process_key(id, int(request.key), 0);
+            if (editing) translateWholeWord(session);
         }
         break;
     default:
@@ -116,7 +145,8 @@ Reply RimeEngine::process(RimeSessionId id, const Request& request) {
             // librime counts UTF-8 bytes. TSF and Win32 Edit count UTF-16 units.
             std::string_view text(context.composition.preedit);
             put(out.preedit, wide(text));
-            auto cursor = std::min(text.size(), size_t(std::max(0, context.composition.cursor_pos)));
+            auto position = session.wordCaret.value_or(std::max(0, context.composition.cursor_pos));
+            auto cursor = std::min(text.size(), position);
             out.cursor = uint32_t(std::min(wide(text.substr(0, cursor)).size(), std::wstring_view(out.preedit).size()));
         }
         const auto& menu = context.menu;

@@ -67,6 +67,29 @@ int wmain(int argc, wchar_t** argv) try {
     auto cancel = key(0xff1b);
     check(!cancel.composing() && !*cancel.commit, "Escape failed");
     check(std::wstring_view(key(',').commit) == L"，", "Chinese punctuation failed");
+    // The dictionary may only recognize a prefix, or prefer a different spelling.
+    auto word = type("XiaoMing");
+    check(std::wstring_view(word.preedit) == L"XiaoMing" && std::wstring_view(word.candidates[0]) == L"XiaoMing",
+          "Missing literal word before partial matches");
+    check(std::wstring_view(key(' ').commit) == L"XiaoMing", "Space split a capitalized word");
+    type("XiaoMng");
+    check(key(0xff51).cursor == 6 && key(0xff51).cursor == 5, "Cannot move within word");
+    word = key('i');
+    check(word.cursor == 6 && std::wstring_view(word.preedit) == L"XiaoMing" &&
+          std::wstring_view(word.candidates[0]) == L"XiaoMing", "Edit lost text after the caret");
+    check(std::wstring_view(engine.process(id, select).commit) == L"XiaoMing", "Selection split edited word");
+    type("Apple");
+    check(key(0xff50).cursor == 0 && key(0xff56).page == 1, "Cannot page while editing word");
+    pick.key = 0;
+    check(std::wstring_view(engine.process(id, pick).commit) == L"Apple", "Cross-page literal selection");
+    type("ABxC");
+    check(key(0xff51).cursor == 3 && key(0xff08).cursor == 2 &&
+          std::wstring_view(key(0xff0d).commit) == L"ABC", "Return dropped suffix after backspace");
+    word = type("Hello");
+    check(std::wstring_view(word.candidates[0]) == L"Hello", "Missing known word");
+    for (uint32_t i = 1; i < word.count; ++i)
+        check(std::wstring_view(word.candidates[i]) != L"Hello", "Duplicate literal candidate");
+    check(std::wstring_view(key(',').commit) == L"Hello，", "Punctuation split a capitalized word");
     engine.close(other);
     engine.close(id);
     std::cout << "Rime smoke passed\n";
