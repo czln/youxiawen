@@ -545,10 +545,45 @@ void comlessShift(ITfKeyEventSink* keys, ITfContext* ctx, Store* store) {
         check(testDown('N') == chinese, "Unexpected mode after COM-less Shift");
     };
     expectChinese(true);
+    // Exercise the first attachment too, before the service owns a context.
+    tap(VK_LSHIFT);
+    tap(VK_RSHIFT);
+    pump(store->hwnd);
+    check(testDown('N'), "Lost queued Shift tap");
     tap(VK_LSHIFT);
     expectChinese(false);
     tap(VK_RSHIFT);
     expectChinese(true);
+    // Two taps restore Chinese, but the first must still cancel active pinyin.
+    const auto before = store->text;
+    BOOL eaten = FALSE;
+    success(keys->OnKeyDown(ctx, 'N', 1, &eaten), "Compose before COM-less Shift");
+    check(eaten && store->text != before, "Missing COM-less composition");
+    tap(VK_LSHIFT);
+    tap(VK_RSHIFT);
+    check(store->text != before, "Shift edited text during preflight");
+    expectChinese(true);
+    check(store->text == before, "Queued Shift did not cancel the composition");
+    // The first toggle can also run while the next Shift is still held.
+    tap(VK_LSHIFT);
+    check(!testDown(VK_RSHIFT), "Second Shift press swallowed");
+    pump(store->hwnd);
+    release(VK_RSHIFT);
+    pump(store->hwnd);
+    check(testDown('N'), "Lost queued Shift press");
+    // A batched letter must be routed using the mode after the tap.
+    tap(VK_SHIFT);
+    check(!testDown('N'), "Queued Shift swallowed the first English letter");
+    expectChinese(false);
+    tap(VK_SHIFT);
+    check(testDown('N'), "Queued Shift lost the first pinyin letter");
+    check(store->text == before, "Preflight wrote the first pinyin letter");
+    success(keys->OnKeyDown(ctx, 'N', 1, &eaten), "Dispatch first pinyin letter");
+    pump(store->hwnd);
+    check(eaten && store->text != before, "Late Shift cancelled the first pinyin letter");
+    check(testDown(VK_ESCAPE), "Missing COM-less Escape");
+    success(keys->OnKeyDown(ctx, VK_ESCAPE, 1, &eaten), "Cancel first pinyin letter");
+    check(eaten && store->text == before, "COM-less Escape did not restore text");
     for (UINT vk : {UINT('A'), UINT(VK_OEM_2)}) {
         BYTE state[256]{};
         check(GetKeyboardState(state), "Read keyboard state");
@@ -566,12 +601,19 @@ void comlessShift(ITfKeyEventSink* keys, ITfContext* ctx, Store* store) {
     keys->OnSetFocus(FALSE);
     keys->OnSetFocus(TRUE);
     expectChinese(true);
+    tap(VK_SHIFT);
+    keys->OnSetFocus(FALSE);
+    keys->OnSetFocus(TRUE);
+    tap(VK_SHIFT);
+    expectChinese(false);
+    tap(VK_SHIFT);
+    expectChinese(true);
     store->scope = IS_PASSWORD;
     tap(VK_SHIFT);
     pump(store->hwnd);
     store->scope = IS_DEFAULT;
     expectChinese(true);
-    std::cout << "COM-less Shift: deferred toggling, chords, focus loss and password passed\n";
+    std::cout << "COM-less Shift: queued taps, composition, chords, focus loss and password passed\n";
 }
 
 void exercise(HMODULE library, const fs::path& expected, bool ai, bool checkContext, bool testShift) {

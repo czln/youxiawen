@@ -15,7 +15,7 @@ struct Key {
 class Input {
 public:
     explicit Input(const fs::path& home) : channel_(home) {}
-    bool wants(Key key, bool ghostVisible = true) const;
+    bool wants(Key key, bool ghostVisible = true, unsigned pendingShifts = 0) const;
     bool press(Key key, bool ghostVisible = true);
     void cancel();
     void toggleEnglish() { cancel(); english_ = !english_; }

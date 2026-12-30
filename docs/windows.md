@@ -109,6 +109,8 @@ python -X utf8 -B windows/build.py --offline --native-only
 python -X utf8 -B -m unittest discover -s tools/tests
 python -X utf8 -B -m unittest discover -s windows/tests
 python -X utf8 -B windows/tests/verify.py
+# 在专用前台窗口模拟 WezTerm 的 Shift 预检，测试期间请保持窗口焦点
+python -X utf8 -B windows/tests/verify.py --comless-shift
 # 可选，先将上表模型文件放入 build/models
 python -X utf8 -B windows/tests/verify.py --stress --inference light standard
 python -X utf8 -B windows/tests/verify.py --cuda --stress --inference light standard

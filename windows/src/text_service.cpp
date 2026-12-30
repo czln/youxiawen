@@ -304,6 +304,7 @@ public:
         *eaten = FALSE;
         if (!enabled_ || !available(ctx)) { clear(); return S_OK; }
         if (context_ && (context_.Get() != ctx || focus_ != GetFocus())) detach();
+        if (pendingShift_ && (pendingShift_.Get() != ctx || pendingFocus_ != GetFocus())) clear();
         auto key = Key::current(vk);
         if (key.shiftKey()) {
             // IMM hosts may not translate a consumed VK_PROCESSKEY release.
@@ -320,8 +321,8 @@ public:
             return S_OK;
         }
         shift_ = false;
-        *eaten = input_.wants(key, panel_.ghostVisible());
-        if (!*eaten) clear();
+        *eaten = input_.wants(key, panel_.ghostVisible(), pendingTaps_);
+        if (!*eaten && !pendingTaps_) clear();
         return S_OK;
     }
 
@@ -335,6 +336,9 @@ public:
             return S_OK;
         }
         shift_ = false;
+        // Some hosts dispatch the next key before our posted messages.
+        // Apply earlier taps here, outside preflight, before starting pinyin.
+        while (pendingTaps_ && pendingShift_.Get() == ctx) finishShift(shiftSerial_);
         return processKey(ctx, key, eaten);
     }
     HRESULT STDMETHODCALLTYPE OnTestKeyUp(ITfContext* ctx, WPARAM vk, LPARAM, BOOL* eaten) override {
@@ -345,9 +349,16 @@ public:
             // A repeated test of the same release must not post a second toggle.
             if (!std::exchange(shift_, false) || !key.shiftKey() || key.shortcut ||
                 !enabled_ || ownEdit_ || !available(ctx) || shiftFocus_ != GetFocus()) return S_OK;
-            pendingFocus_ = shiftFocus_;
-            pendingShift_ = ctx;
-            if (!PostMessageW(timer_, kToggleShift, ++shiftSerial_, 0)) pendingShift_.Reset();
+            // Separate taps can arrive before the host pumps posted messages.
+            // Share a generation only while they target the same editor.
+            if (pendingShift_.Get() != ctx || pendingFocus_ != shiftFocus_) {
+                ++shiftSerial_;
+                pendingFocus_ = shiftFocus_;
+                pendingShift_ = ctx;
+                pendingTaps_ = 0;
+            }
+            if (PostMessageW(timer_, kToggleShift, shiftSerial_, 0)) ++pendingTaps_;
+            else if (!pendingTaps_) pendingShift_.Reset();
             return S_OK;
         }
         *eaten = enabled_ && shift_ && key.shiftKey() && !key.shortcut && available(ctx);
@@ -374,8 +385,9 @@ private:
     void refreshLayout();
     static constexpr UINT kToggleShift = WM_APP + 23;
     void finishShift(WPARAM serial) {
-        if (serial != shiftSerial_ || !pendingShift_) return;
-        auto ctx = std::move(pendingShift_);
+        if (serial != shiftSerial_ || !pendingTaps_) return;
+        auto ctx = pendingShift_;
+        if (--pendingTaps_ == 0) pendingShift_.Reset();
         if (!enabled_ || ownEdit_ || !pendingFocus_ || pendingFocus_ != GetFocus() ||
             GetForegroundWindow() != GetAncestor(pendingFocus_, GA_ROOT)) return;
         ComPtr<ITfDocumentMgr> doc;
@@ -386,8 +398,12 @@ private:
         processKey(ctx.Get(), {VK_SHIFT}, &handled);
     }
     void clear(bool external = false) {
+        pendingTaps_ = 0;
         pendingShift_.Reset();
         shift_ = false;
+        clearInput(external);
+    }
+    void clearInput(bool external = false) {
         layoutRetries_ = 0;
         caret_ = end_ = {};
         if (timer_) KillTimer(timer_, 1);
@@ -406,7 +422,7 @@ private:
     }
     void attach(ITfContext* ctx) {
         if (ctx == context_.Get() && focus_ == GetFocus()) return;
-        detach();
+        if (context_) detach();
         focus_ = GetFocus();
         context_ = ctx;
         auto source = query<ITfSource>(ctx);
@@ -426,7 +442,8 @@ private:
         }
         if (key.shiftKey()) {
             composition_.cancel(ctx, cookie);
-            clear();
+            // A later Shift may already be held or queued for this editor.
+            clearInput();
             input_.toggleEnglish();
             auto current = selection(ctx, cookie);
             panel_.mode(focus_, CaretLayout(ctx, cookie, focus_).at(current.Get()), input_.english());
@@ -547,6 +564,7 @@ private:
     ComPtr<ITfContext> pendingShift_;
     HWND shiftFocus_ = nullptr, pendingFocus_ = nullptr;
     WPARAM shiftSerial_ = 0;
+    unsigned pendingTaps_ = 0;
     HWND timer_ = nullptr, focus_ = nullptr;
     RECT caret_{}, end_{};
     Composition composition_;
